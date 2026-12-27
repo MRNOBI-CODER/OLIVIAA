@@ -391,15 +391,16 @@ def get_question(idx: int) -> QuizQuestion | None:
     return None
 
 
-async def fetch_quiz_image_url(q: QuizQuestion, timeout: float = 5.0) -> str:
-    """Fetch official high-res anime character photo via free Jikan (MyAnimeList) API with in-memory cache."""
+async def fetch_quiz_image_url(q: QuizQuestion, timeout: float = 8.0) -> str:
+    """Fetch official high-res anime character photo via Jikan (MyAnimeList) with AniList GraphQL fallback (zero API keys)."""
     key = q.character_query.lower()
     if key in _image_cache:
         return _image_cache[key]
-    url = "https://api.jikan.moe/v4/characters"
+    headers = {"User-Agent": "OLIVIA-Bot/1.0"}
+    # Primary: Jikan (MyAnimeList)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(url, params={"q": q.character_query, "limit": 1})
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+            resp = await client.get("https://api.jikan.moe/v4/characters", params={"q": q.character_query, "limit": 1})
             if resp.status_code == 200:
                 items = resp.json().get("data") or []
                 if items:
@@ -409,4 +410,21 @@ async def fetch_quiz_image_url(q: QuizQuestion, timeout: float = 5.0) -> str:
                         return img
     except Exception as exc:
         logger.debug("Jikan anime image fetch skipped for %s: %s", q.character_query, exc)
+    # Fallback: AniList public GraphQL API (free, no key needed)
+    try:
+        gql = "query ($search: String) { Character(search: $search) { image { large medium } } }"
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+            resp = await client.post(
+                "https://graphql.anilist.co",
+                json={"query": gql, "variables": {"search": q.character_query}},
+            )
+            if resp.status_code == 200:
+                char = ((resp.json().get("data") or {}).get("Character") or {})
+                img_obj = char.get("image") or {}
+                img = img_obj.get("large") or img_obj.get("medium") or ""
+                if img:
+                    _image_cache[key] = img
+                    return img
+    except Exception as exc:
+        logger.debug("AniList anime image fetch skipped for %s: %s", q.character_query, exc)
     return ""
