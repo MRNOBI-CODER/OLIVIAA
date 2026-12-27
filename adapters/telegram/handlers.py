@@ -48,6 +48,7 @@ from core.humanizer import AntiRepetitionBuffer, strip_ai_slop
 from core.memory_engine import (
     build_memory_query,
     compute_familiarity_label,
+    has_followup_cue,
     has_instant_memory_cue,
     rank_relevant_memories,
 )
@@ -1729,6 +1730,14 @@ class OliviaHandlers:
             "created_at": now,
         })
 
+        # Next-day follow-up capture: remember exams, health, interviews, trips to ask about next time!
+        if has_followup_cue(text):
+            await self.mongo.db.user_followups.update_one(
+                {"user_id": user.id, "asked": False},
+                {"$set": {"topic": text[:160], "created_at": now, "asked": False}},
+                upsert=True,
+            )
+
         # Auto-capture user birthday for exact 12:01 AM IST AI wish!
         bday = extract_birthday_from_text(text)
         if bday:
@@ -1800,7 +1809,7 @@ class OliviaHandlers:
             mood_doc = await self.mongo.db.mood_states.find_one({"chat_id": chat.id})
             mood = apply_decay(mood_doc, now=now)
 
-        await self._maybe_react(msg, mood.get("primary_mood", "normal"))
+        asyncio.create_task(self._maybe_react(msg, mood.get("primary_mood", "normal")))
 
         # Optional live web search for current news/weather/cricket/facts
         search_ctx = ""
@@ -1836,6 +1845,21 @@ class OliviaHandlers:
             {"user_id": user.id, "scope": cp_scope, "chat_id": chat.id}
         )
 
+        reality_ctx = await build_live_reality_context()
+        # Group Drama Awareness: give Olivia the last 10 GC messages with sender names explicitly
+        if is_group and hist_docs[:-1]:
+            gc_lines = [d.get("content", "")[:140] for d in hist_docs[-11:-1] if d.get("content")]
+            if gc_lines:
+                reality_ctx += "\n- Recent Group Chat conversation (read the room & ongoing drama/jokes):\n  " + "\n  ".join(gc_lines)
+
+        # Next-Day Follow-Up check (ask naturally once if user mentioned an exam/health/event >= 6h ago)
+        fup_doc = await self.mongo.db.user_followups.find_one({"user_id": user.id, "asked": False})
+        if fup_doc and fup_doc.get("created_at"):
+            created_utc = ensure_utc(fup_doc["created_at"])
+            if created_utc and (now - created_utc) >= timedelta(hours=6):
+                reality_ctx += f"\n- Pending follow-up from earlier chat (ask naturally once): {fup_doc.get('topic', '')}"
+                await self.mongo.db.user_followups.update_one({"_id": fup_doc["_id"]}, {"$set": {"asked": True}})
+
         system_prompt = build_system_prompt(
             identity=self.identity,
             mood=mood,
@@ -1848,7 +1872,7 @@ class OliviaHandlers:
             language=user_doc.get("language", "hinglish"),
             response_style=user_doc.get("response_style", "natural"),
             live_search_context=search_ctx,
-            live_reality_context=await build_live_reality_context(),
+            live_reality_context=reality_ctx,
             familiarity=familiarity,
         )
 
