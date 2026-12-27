@@ -12,10 +12,35 @@ from pathlib import Path
 
 from core.ai_router import AIRouter
 
+import re
+
+_UNSAFE_STICKER_RE = re.compile(
+    r"\b(unsafe|nsfw|18\+|porn|nude|nudity|sexual|sex|hentai|boobs|dick|pussy|cock|fuck|fucking|bitch|asshole|slut|whore|"
+    r"gaali|gali|abusive|vulgar|explicit|gand|gaand|lund|chut|chutiya|madarchod|bhenchod|behenchod|bsdk|randi|harami|kamina|mrwa|marwa)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_unsafe_sticker(desc: str, emoji: str = "", set_name: str = "") -> bool:
+    blob = f"{desc or ''} {set_name or ''}".strip()
+    if not blob:
+        return False
+    if blob.upper().startswith("UNSAFE"):
+        return True
+    if _UNSAFE_STICKER_RE.search(blob):
+        return True
+    # Avoid auto-picking suggestive standalone peach/eggplant stickers unless owner explicitly approved clean pack
+    if (emoji or "").strip() in {"🍑", "🍆", "💦", "🔞"}:
+        return True
+    return False
+
 logger = logging.getLogger(__name__)
 
 STICKER_DESCRIBE_PROMPT = (
-    "Look at this Telegram sticker carefully. In ONE short plain English/Hinglish sentence (max 18 words), "
+    "Look at this Telegram sticker carefully. First check if it contains ANY abusive slang/gaali (Hindi or English), "
+    "vulgar gesture, sexual/18+/NSFW content, nudity, hate speech, or offensive text. "
+    "If YES, reply with ONLY the single word: UNSAFE. "
+    "Otherwise, in ONE short plain English/Hinglish sentence (max 18 words), "
     "describe the exact expression/meme/text shown and the exact chat situation where a girl would send it. "
     "Example: 'Girl rolling eyes sarcastically — send when someone says something dumb or overdramatic.'"
 )
@@ -130,6 +155,11 @@ class StickerBrain:
             return False
 
         desc = await self.describe_sticker_visual(bot, sticker_obj)
+        emoji = getattr(sticker_obj, "emoji", "") or ""
+        set_name = getattr(sticker_obj, "set_name", "") or "custom"
+        if _is_unsafe_sticker(desc, emoji=emoji, set_name=set_name):
+            logger.info("Blocked unsafe/vulgar/18+ sticker from learning: set=%s emoji=%s", set_name, emoji)
+            return False
         await self.db.stickers_bank.insert_one({
             "file_unique_id": uid,
             "file_id": sticker_obj.file_id,
@@ -175,6 +205,12 @@ class StickerBrain:
 
         docs = await self.db.stickers_bank.find().sort("created_at", -1).limit(40).to_list(length=40)
         # Never spam the same 1 sticker back-to-back; require variety before auto-picking
+        if len(docs) < 3:
+            return None
+        docs = [
+            d for d in docs
+            if not _is_unsafe_sticker(d.get("description", ""), d.get("emoji", ""), d.get("set_name", ""))
+        ]
         if len(docs) < 3:
             return None
         fresh = [d for d in docs if d.get("file_id") not in self._recent_file_ids]
