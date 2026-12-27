@@ -115,6 +115,62 @@ def ist_time_vibe(dt_ist: datetime | None = None) -> str:
     return f"{cur.strftime('%I:%M %p IST, %A %d %b %Y')} ({period})"
 
 
+
+_DAILY_ROUTINE_SLOTS: dict[str, tuple[str, ...]] = {
+    "late_night": (
+        "scrolling reels in bed with headphones on, half sleepy",
+        "listening to soft late-night music in your room while Inayat is asleep",
+        "overthinking random life stuff and scrolling Telegram late at night",
+    ),
+    "early_morning": (
+        "just woke up, making morning chai in the flat with Inayat",
+        "getting ready for college, still half sleepy",
+        "having a quiet morning walk and chai near your flat",
+    ),
+    "morning": (
+        "attending LLB lectures at K.K. University with Ruchika",
+        "sitting in college class taking half-serious notes and whispering jokes with Ruchika",
+        "preparing for moot court / law notes on campus",
+    ),
+    "afternoon": (
+        "chilling at the college canteen with chai/samosa after lectures",
+        "back at the flat after college, having lunch and resting a bit",
+        "revising a few LLB case notes at the flat with Inayat",
+    ),
+    "evening": (
+        "evening chai break and light walk outside with Inayat",
+        "finishing a small LLB assignment while listening to music",
+        "relaxing on the balcony/terrace enjoying the evening breeze",
+    ),
+    "night": (
+        "just finished dinner at the flat, relaxing and texting friends",
+        "chilling on the bed scrolling Insta/Telegram after dinner",
+        "chatting with Inayat and winding down for the night",
+    ),
+}
+
+
+def get_daily_routine_status(dt_ist: datetime | None = None) -> str:
+    """Deterministic IST routine for today's time slot so Olivia stays 100% consistent across messages."""
+    cur = dt_ist or now_ist()
+    h = cur.hour
+    if 0 <= h < 5:
+        slot = "late_night"
+    elif 5 <= h < 9:
+        slot = "early_morning"
+    elif 9 <= h < 13:
+        slot = "morning"
+    elif 13 <= h < 17:
+        slot = "afternoon"
+    elif 17 <= h < 21:
+        slot = "evening"
+    else:
+        slot = "night"
+    options = _DAILY_ROUTINE_SLOTS[slot]
+    idx = (cur.year * 37 + cur.month * 13 + cur.day * 7 + len(slot)) % len(options)
+    return options[idx]
+
+
 def get_today_occasion(dt_ist: datetime | None = None) -> dict[str, Any] | None:
     cur = dt_ist or now_ist()
     entry = LUNAR_OCCASIONS.get((cur.year, cur.month, cur.day)) or FIXED_OCCASIONS.get((cur.month, cur.day))
@@ -272,7 +328,11 @@ async def build_live_reality_context(dt_ist: datetime | None = None) -> str:
     trends = await get_india_live_trends(limit=5)
     occ = get_today_occasion(cur)
 
-    parts = [f"- Current India time: {ist_time_vibe(cur)}"]
+    parts = [
+        f"- Current India time: {ist_time_vibe(cur)}",
+        f"- Your consistent current activity right now: {get_daily_routine_status(cur)} "
+        "(stay consistent with this if asked what you are doing — do NOT contradict yourself 10 mins later!)",
+    ]
     if weather:
         parts.append(
             f"- Live Patna/Nalanda weather right now: {weather} "
