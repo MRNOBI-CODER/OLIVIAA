@@ -1983,7 +1983,38 @@ class OliviaHandlers:
 
         if await self._handle_natural_moderation(update, context, text):
             return
-        await self._respond_conversational(update, context, text)
+
+        # Replied-photo / replied-sticker vision: if user replies to a photo or static sticker with text,
+        # attach the replied media so Olivia can actually see it and answer!
+        media_b64: str | None = None
+        media_mime: str | None = None
+        reply = getattr(msg, "reply_to_message", None)
+        if reply is not None:
+            try:
+                if getattr(reply, "photo", None):
+                    photo_file = await reply.photo[-1].get_file()
+                    raw = await photo_file.download_as_bytearray()
+                    media_b64 = base64.b64encode(bytes(raw)).decode("ascii")
+                    media_mime = "image/jpeg"
+                elif (
+                    getattr(reply, "sticker", None)
+                    and not getattr(reply.sticker, "is_animated", False)
+                    and not getattr(reply.sticker, "is_video", False)
+                ):
+                    sticker_file = await reply.sticker.get_file()
+                    raw = await sticker_file.download_as_bytearray()
+                    media_b64 = base64.b64encode(bytes(raw)).decode("ascii")
+                    media_mime = "image/webp"
+            except Exception as exc:
+                logger.warning("Replied media download failed: %s", exc)
+
+        await self._respond_conversational(
+            update,
+            context,
+            text,
+            media_base64=media_b64,
+            media_mime=media_mime or "image/jpeg",
+        )
 
     async def handle_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.message
