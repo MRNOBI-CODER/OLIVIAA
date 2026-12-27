@@ -41,6 +41,9 @@ def rank_relevant_memories(docs: list[dict[str, Any]], query_text: str, limit: i
         if not content:
             continue
         norm = content.lower()
+        # Filter out poisoned filler-word name memories (e.g. "User's name is Acha")
+        if re.search(r"\b(name|naam|nickname)\b.{0,22}\b(ach+a|nikal|marja|soj+a|chup|pagal|soha+|suhu+|bata|ok|okay|haan|hmm|raj|inayat|ruchika|surya|aliza)\b", norm):
+            continue
         if norm in seen:
             continue
         seen.add(norm)
