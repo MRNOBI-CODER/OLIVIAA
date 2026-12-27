@@ -132,7 +132,6 @@ def profile_kb(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🎮 𝐆ᴀᴍᴇ 𝐏ʀᴏғɪʟᴇ", callback_data=make_cb(user_id, "game_prof")),
-            InlineKeyboardButton("⚙ 𝐒ᴇᴛᴛɪɴɢs", callback_data=make_cb(user_id, "settings")),
         ],
         [
             InlineKeyboardButton("🔄 𝐑ᴇғʀᴇsʜ", callback_data=make_cb(user_id, "profile")),
