@@ -151,17 +151,27 @@ class AIRouter:
         payload_mime = media_mime or image_mime
 
         attempts: list[tuple[str, str, str]] = []
-        # 1) All Gemini keys (primary model first, then fallback model)
+        has_media = bool(payload_b64 and payload_mime)
+        gemini_attempts: list[tuple[str, str, str]] = []
         for idx, key in self._ordered_keys(self.gemini_keys, self._g_idx):
-            attempts.append((f"gemini_k{idx}", self.gemini_model, key))
+            gemini_attempts.append((f"gemini_k{idx}", self.gemini_model, key))
             if self.gemini_model != GEMINI_FALLBACK_MODEL:
-                attempts.append((f"gemini_fb_k{idx}", GEMINI_FALLBACK_MODEL, key))
+                gemini_attempts.append((f"gemini_fb_k{idx}", GEMINI_FALLBACK_MODEL, key))
 
-        # 2) All Groq keys (text fallback even if media was attached)
+        groq_attempts: list[tuple[str, str, str]] = []
         for idx, key in self._ordered_keys(self.groq_keys, self._q_idx):
-            attempts.append((f"groq_k{idx}", self.groq_model, key))
+            groq_attempts.append((f"groq_k{idx}", self.groq_model, key))
             if self.groq_model != GROQ_FALLBACK_MODEL:
-                attempts.append((f"groq_fb_k{idx}", GROQ_FALLBACK_MODEL, key))
+                groq_attempts.append((f"groq_fb_k{idx}", GROQ_FALLBACK_MODEL, key))
+
+        # Fast path: text-only chat tries Groq (ultra-fast crisp Hinglish) first;
+        # image/sticker/video/audio ALWAYS tries Gemini multimodal first!
+        if has_media:
+            attempts.extend(gemini_attempts)
+            attempts.extend(groq_attempts)
+        else:
+            attempts.extend(groq_attempts)
+            attempts.extend(gemini_attempts)
 
         # 3) OpenRouter fallback
         if self.openrouter_api_key:
