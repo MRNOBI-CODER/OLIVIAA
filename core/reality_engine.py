@@ -1,3 +1,4 @@
+import asyncio
 """Live Reality Engine — real-time Patna weather, India online trends, IST clock, birthday parser, and occasions."""
 
 import logging
@@ -321,11 +322,39 @@ async def get_patna_weather(timeout: float = 5.0) -> str:
     return _weather_cache["text"]
 
 
-async def build_live_reality_context(dt_ist: datetime | None = None) -> str:
-    """Build compact real-world Patna time + weather + India online trends + occasion grounding for Olivia."""
+_refresh_tasks: dict[str, asyncio.Task] = {}
+
+
+def _trigger_bg_refresh(key: str, coro) -> None:
+    task = _refresh_tasks.get(key)
+    if task is not None and not task.done():
+        coro.close()
+        return
+    try:
+        loop = asyncio.get_running_loop()
+        _refresh_tasks[key] = loop.create_task(coro)
+    except RuntimeError:
+        coro.close()
+
+
+async def build_live_reality_context(
+    dt_ist: datetime | None = None,
+    include_trends: bool = True,
+) -> str:
+    """Build compact real-world Patna time + weather + India online trends + occasion grounding in 0ms."""
     cur = dt_ist or now_ist()
-    weather = await get_patna_weather()
-    trends = await get_india_live_trends(limit=5)
+    now_mono = time.monotonic()
+
+    weather = _weather_cache.get("text", "")
+    if not weather or (now_mono - float(_weather_cache.get("fetched_at", 0.0))) >= WEATHER_CACHE_TTL:
+        _trigger_bg_refresh("weather", get_patna_weather())
+
+    trends: list[str] = []
+    if include_trends:
+        trends = list(_trends_cache.get("items") or [])[:5]
+        if not trends or (now_mono - float(_trends_cache.get("fetched_at", 0.0))) >= TRENDS_CACHE_TTL:
+            _trigger_bg_refresh("trends", get_india_live_trends(limit=5))
+
     occ = get_today_occasion(cur)
 
     parts = [
