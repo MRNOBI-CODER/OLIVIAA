@@ -1,0 +1,22 @@
+# Integer cents only ($1.00 = 100 cents). Avoid floats for money.
+currency:
+  starting_bank_cents: 50000          # $500
+  maintenance_free_limit_cents: 500000 # $5,000
+  maintenance_fee_cents: 10000         # $100/month above limit
+  rob_tax_bps: 980                     # 9.80% (basis points / 10000)
+  revive_cost_cents: 29900             # $299
+  protection_24h_cents: 15000          # $150
+  protection_48h_cents: 20000          # $200
+
+kills:
+  first_reward_cents: 10000            # $100
+  streak_step_cents: 5000              # +$50 per additional consecutive kill
+  mega_reward_cents: 10000             # +$100 (confirm trigger before go-live)
+
+vehicles:
+  max_per_player: 10
+
+bounty:
+  # Pending final owner approval before live launch
+  min_amount_cents: 50000              # $500 (or 100000 for $1,000)
+  expiry_hours: 72

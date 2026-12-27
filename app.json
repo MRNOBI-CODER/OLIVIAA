@@ -1,0 +1,19 @@
+{
+  "name": "OLIVIA V4 Ultimate — Ego Networks",
+  "description": "Real-girl personality Telegram bot with multimodal Photo/Video/Voice vision, live /owner media & broadcast control center, privacy-isolated memory, and multiplayer game.",
+  "keywords": ["telegram", "bot", "olivia", "ego-network", "gemini", "groq"],
+  "env": {
+    "TELEGRAM_BOT_TOKEN": {"description": "Bot token from @BotFather", "required": true},
+    "OWNER_IDS": {"description": "Your numeric Telegram User ID (comma-separated for multiple)", "required": true},
+    "MONGO_URI": {"description": "MongoDB Atlas connection string", "required": true},
+    "GEMINI_API_KEY": {"description": "Primary Google Gemini API key", "required": false},
+    "GEMINI_API_KEYS": {"description": "Optional comma-separated Gemini keys for rotation", "required": false},
+    "GROQ_API_KEY": {"description": "Groq API key (fallback + Whisper voice notes)", "required": false},
+    "OPENROUTER_API_KEY": {"description": "Optional 3rd fallback OpenRouter API key", "required": false},
+    "FORCE_LEASE_TAKEOVER": {"description": "Auto-takeover worker lease on quick redeploy", "value": "true"}
+  },
+  "formation": {
+    "worker": {"quantity": 1, "size": "basic"}
+  },
+  "buildpacks": [{"url": "heroku/python"}]
+}

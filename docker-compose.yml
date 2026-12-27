@@ -1,0 +1,8 @@
+services:
+  olivia-bot:
+    build: .
+    container_name: olivia-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: python -m adapters.telegram.bot

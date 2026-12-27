@@ -1,0 +1,353 @@
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+GEMINI_FALLBACK_MODEL = "gemini-2.0-flash"
+GROQ_FALLBACK_MODEL = "llama-3.1-8b-instant"
+
+
+@dataclass
+class AIResponse:
+    text: str
+    provider: str
+    latency_ms: int
+
+
+class ProviderCircuitBreaker:
+    def __init__(self, failure_threshold: int = 3, cooldown_seconds: int = 45) -> None:
+        self.failure_threshold = failure_threshold
+        self.cooldown_seconds = cooldown_seconds
+        self._failures: dict[str, int] = {}
+        self._open_until: dict[str, float] = {}
+
+    def is_open(self, provider: str) -> bool:
+        until = self._open_until.get(provider, 0.0)
+        return time.monotonic() < until
+
+    def record_success(self, provider: str) -> None:
+        self._failures[provider] = 0
+        self._open_until[provider] = 0.0
+
+    def record_failure(self, provider: str) -> None:
+        count = self._failures.get(provider, 0) + 1
+        self._failures[provider] = count
+        if count >= self.failure_threshold:
+            self._open_until[provider] = time.monotonic() + self.cooldown_seconds
+
+
+def _merge_gemini_contents(
+    history: list[dict[str, str]],
+    user_message: str,
+    media_base64: str | None = None,
+    media_mime: str = "image/jpeg",
+) -> list[dict[str, Any]]:
+    """Build strictly alternating user/model turns so Gemini never rejects consecutive user messages."""
+    contents: list[dict[str, Any]] = []
+    for item in history[-16:]:
+        text = (item.get("content") or "").strip()
+        if not text:
+            continue
+        role = "model" if item.get("role") == "assistant" else "user"
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"][0]["text"] += f"\n{text}"
+        else:
+            contents.append({"role": role, "parts": [{"text": text}]})
+
+    while contents and contents[0]["role"] == "model":
+        contents.pop(0)
+
+    current_parts: list[dict[str, Any]] = []
+    if media_base64:
+        current_parts.append({"inline_data": {"mime_type": media_mime, "data": media_base64}})
+    current_parts.append({"text": f"<user_message>{user_message}</user_message>"})
+
+    if contents and contents[-1]["role"] == "user" and not media_base64:
+        contents[-1]["parts"][0]["text"] += f"\n<user_message>{user_message}</user_message>"
+    elif contents and contents[-1]["role"] == "user" and media_base64:
+        contents[-1]["parts"].extend(current_parts)
+    else:
+        contents.append({"role": "user", "parts": current_parts})
+
+    return contents
+
+
+def _extract_gemini_text(data: dict[str, Any]) -> str:
+    candidates = data.get("candidates") or []
+    if not candidates:
+        block = (data.get("promptFeedback") or {}).get("blockReason", "empty_candidates")
+        raise ValueError(f"Gemini returned no candidates ({block})")
+    content = candidates[0].get("content") or {}
+    parts = content.get("parts") or []
+    text_chunks = [
+        p["text"]
+        for p in parts
+        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+    ]
+    joined = "".join(text_chunks).strip()
+    if not joined:
+        finish = candidates[0].get("finishReason", "unknown")
+        raise ValueError(f"Gemini returned empty text (finishReason={finish})")
+    return joined
+
+
+class AIRouter:
+    def __init__(
+        self,
+        gemini_api_key: str = "",
+        gemini_model: str = "gemini-2.5-flash",
+        groq_api_key: str = "",
+        groq_model: str = "llama-3.3-70b-versatile",
+        timeout_seconds: float = 30.0,
+        gemini_api_keys: list[str] | None = None,
+        groq_api_keys: list[str] | None = None,
+        openrouter_api_key: str = "",
+        openrouter_model: str = "meta-llama/llama-3.3-70b-instruct:free",
+    ) -> None:
+        self.gemini_keys: list[str] = [k.strip() for k in (gemini_api_keys or []) if k.strip()]
+        if gemini_api_key.strip() and gemini_api_key.strip() not in self.gemini_keys:
+            self.gemini_keys.insert(0, gemini_api_key.strip())
+
+        self.groq_keys: list[str] = [k.strip() for k in (groq_api_keys or []) if k.strip()]
+        if groq_api_key.strip() and groq_api_key.strip() not in self.groq_keys:
+            self.groq_keys.insert(0, groq_api_key.strip())
+
+        self.gemini_model = gemini_model.strip() or "gemini-2.5-flash"
+        self.groq_model = groq_model.strip() or "llama-3.3-70b-versatile"
+        self.openrouter_api_key = openrouter_api_key.strip()
+        self.openrouter_model = openrouter_model.strip() or "meta-llama/llama-3.3-70b-instruct:free"
+        self.timeout_seconds = timeout_seconds
+        self.breaker = ProviderCircuitBreaker()
+        self.last_errors: dict[str, str] = {}
+        self._g_idx = 0
+        self._q_idx = 0
+
+    @property
+    def primary_groq_key(self) -> str:
+        return self.groq_keys[0] if self.groq_keys else ""
+
+    def _ordered_keys(self, keys: list[str], start_idx: int) -> list[tuple[int, str]]:
+        if not keys:
+            return []
+        n = len(keys)
+        return [((start_idx + i) % n, keys[(start_idx + i) % n]) for i in range(n)]
+
+    async def generate(
+        self,
+        system_prompt: str,
+        history: list[dict[str, str]],
+        user_message: str,
+        image_base64: str | None = None,
+        image_mime: str = "image/jpeg",
+        media_base64: str | None = None,
+        media_mime: str | None = None,
+    ) -> AIResponse:
+        # Support both image_* (backward compatible) and generic media_* (photo/video/audio)
+        payload_b64 = media_base64 or image_base64
+        payload_mime = media_mime or image_mime
+
+        attempts: list[tuple[str, str, str]] = []
+        # 1) All Gemini keys (primary model first, then fallback model)
+        for idx, key in self._ordered_keys(self.gemini_keys, self._g_idx):
+            attempts.append((f"gemini_k{idx}", self.gemini_model, key))
+            if self.gemini_model != GEMINI_FALLBACK_MODEL:
+                attempts.append((f"gemini_fb_k{idx}", GEMINI_FALLBACK_MODEL, key))
+
+        # 2) All Groq keys (text fallback even if media was attached)
+        for idx, key in self._ordered_keys(self.groq_keys, self._q_idx):
+            attempts.append((f"groq_k{idx}", self.groq_model, key))
+            if self.groq_model != GROQ_FALLBACK_MODEL:
+                attempts.append((f"groq_fb_k{idx}", GROQ_FALLBACK_MODEL, key))
+
+        # 3) OpenRouter fallback
+        if self.openrouter_api_key:
+            attempts.append(("openrouter", self.openrouter_model, self.openrouter_api_key))
+
+        if not attempts:
+            raise RuntimeError("No AI API key configured! Set GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY.")
+
+        last_error: Exception | None = None
+        for tag, model, api_key in attempts:
+            if self.breaker.is_open(tag):
+                logger.warning("Skipping provider %s (circuit open)", tag)
+                continue
+
+            start = time.monotonic()
+            try:
+                if tag.startswith("gemini"):
+                    text = await self._call_gemini(
+                        api_key=api_key,
+                        model=model,
+                        system_prompt=system_prompt,
+                        history=history,
+                        user_message=user_message,
+                        media_base64=payload_b64,
+                        media_mime=payload_mime,
+                    )
+                    if self.gemini_keys:
+                        self._g_idx = (self._g_idx + 1) % len(self.gemini_keys)
+                elif tag.startswith("groq"):
+                    text = await self._call_openai_compat(
+                        url="https://api.groq.com/openai/v1/chat/completions",
+                        api_key=api_key,
+                        model=model,
+                        system_prompt=system_prompt,
+                        history=history,
+                        user_message=user_message,
+                    )
+                    if self.groq_keys:
+                        self._q_idx = (self._q_idx + 1) % len(self.groq_keys)
+                else:
+                    text = await self._call_openai_compat(
+                        url="https://openrouter.ai/api/v1/chat/completions",
+                        api_key=api_key,
+                        model=model,
+                        system_prompt=system_prompt,
+                        history=history,
+                        user_message=user_message,
+                    )
+                latency_ms = int((time.monotonic() - start) * 1000)
+                self.breaker.record_success(tag)
+                self.last_errors.pop(tag, None)
+                return AIResponse(text=text, provider=f"{tag}:{model}", latency_ms=latency_ms)
+            except Exception as exc:
+                self.breaker.record_failure(tag)
+                last_error = exc
+                err_str = str(exc)[:220]
+                self.last_errors[tag] = err_str
+                logger.error("Provider %s (%s) failed: %s", tag, model, err_str)
+
+        raise RuntimeError(f"All AI providers failed: {last_error}")
+
+    async def test_providers(self) -> dict[str, str]:
+        """Run a live diagnostic ping on configured providers for /testai & /owner panel."""
+        results: dict[str, str] = {}
+        if self.gemini_keys:
+            for i, key in enumerate(self.gemini_keys, 1):
+                try:
+                    t0 = time.monotonic()
+                    await self._call_gemini(
+                        api_key=key,
+                        model=self.gemini_model,
+                        system_prompt="Reply with only: OK",
+                        history=[],
+                        user_message="ping",
+                    )
+                    ms = int((time.monotonic() - t0) * 1000)
+                    results[f"Gemini #{i} ({self.gemini_model})"] = f"OK ({ms}ms)"
+                except Exception as exc:
+                    results[f"Gemini #{i} ({self.gemini_model})"] = f"FAIL: {str(exc)[:120]}"
+        else:
+            results["Gemini"] = "NOT SET"
+
+        if self.groq_keys:
+            for i, key in enumerate(self.groq_keys, 1):
+                try:
+                    t0 = time.monotonic()
+                    await self._call_openai_compat(
+                        url="https://api.groq.com/openai/v1/chat/completions",
+                        api_key=key,
+                        model=self.groq_model,
+                        system_prompt="Reply with only: OK",
+                        history=[],
+                        user_message="ping",
+                    )
+                    ms = int((time.monotonic() - t0) * 1000)
+                    results[f"Groq #{i} ({self.groq_model})"] = f"OK ({ms}ms)"
+                except Exception as exc:
+                    results[f"Groq #{i} ({self.groq_model})"] = f"FAIL: {str(exc)[:120]}"
+        else:
+            results["Groq"] = "NOT SET"
+
+        if self.openrouter_api_key:
+            try:
+                t0 = time.monotonic()
+                await self._call_openai_compat(
+                    url="https://openrouter.ai/api/v1/chat/completions",
+                    api_key=self.openrouter_api_key,
+                    model=self.openrouter_model,
+                    system_prompt="Reply with only: OK",
+                    history=[],
+                    user_message="ping",
+                )
+                ms = int((time.monotonic() - t0) * 1000)
+                results[f"OpenRouter ({self.openrouter_model})"] = f"OK ({ms}ms)"
+            except Exception as exc:
+                results["OpenRouter"] = f"FAIL: {str(exc)[:120]}"
+        return results
+
+    async def _call_gemini(
+        self,
+        api_key: str,
+        model: str,
+        system_prompt: str,
+        history: list[dict[str, str]],
+        user_message: str,
+        media_base64: str | None = None,
+        media_mime: str = "image/jpeg",
+    ) -> str:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent?key={api_key}"
+        )
+        contents = _merge_gemini_contents(
+            history=history,
+            user_message=user_message,
+            media_base64=media_base64,
+            media_mime=media_mime,
+        )
+        gen_config: dict[str, Any] = {"temperature": 0.9, "maxOutputTokens": 1024}
+        if "2.5" in model:
+            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": gen_config,
+        }
+        timeout = max(self.timeout_seconds, 45.0) if (media_base64 and media_mime.startswith("video/")) else self.timeout_seconds
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, json=payload)
+            if resp.status_code >= 400:
+                detail = resp.text[:250].replace("\n", " ")
+                raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+            data = resp.json()
+        return _extract_gemini_text(data)
+
+    async def _call_openai_compat(
+        self,
+        url: str,
+        api_key: str,
+        model: str,
+        system_prompt: str,
+        history: list[dict[str, str]],
+        user_message: str,
+    ) -> str:
+        messages = [{"role": "system", "content": system_prompt}]
+        for item in history[-16:]:
+            content = (item.get("content") or "").strip()
+            if content:
+                messages.append({"role": item["role"], "content": content})
+        messages.append({"role": "user", "content": f"<user_message>{user_message}</user_message>"})
+
+        headers = {"Authorization": f"Bearer {api_key}"}
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.9,
+            "max_tokens": 700,
+        }
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                detail = resp.text[:250].replace("\n", " ")
+                raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+            data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise ValueError("Provider returned empty choices")
+        return (choices[0].get("message", {}).get("content") or "").strip()
