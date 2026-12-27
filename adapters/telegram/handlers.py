@@ -1581,8 +1581,21 @@ class OliviaHandlers:
     # ---------- Shared Conversational AI Pipeline ----------
 
     async def _maybe_react(self, msg, mood_name: str) -> None:
-        emoji = REACTION_BY_MOOD.get(mood_name)
-        if not emoji or random.random() > 0.35:
+        txt = (getattr(msg, "text", None) or "").lower()
+        emoji = None
+        if any(w in txt for w in ("haha", "lol", "😂", "🤣", "pagal", "funny")):
+            emoji = "😂"
+        elif any(w in txt for w in ("sad", "ro", "cry", "dukh", "😭", "hurt")):
+            emoji = "😭"
+        elif any(w in txt for w in ("kya hua", "bata", "scene", "shock", "wait", "sach")):
+            emoji = "👀"
+        elif any(w in txt for w in ("op", "fire", "mast", "killer", "🔥", "bawal")):
+            emoji = "🔥"
+        elif any(w in txt for w in ("love", "miss", "bestie", "❤️", "pyar")):
+            emoji = "❤"
+        else:
+            emoji = REACTION_BY_MOOD.get(mood_name)
+        if not emoji or random.random() > 0.45:
             return
         try:
             await msg.set_reaction([ReactionTypeEmoji(emoji)])
@@ -2143,7 +2156,18 @@ class OliviaHandlers:
         if is_group and not is_reply_to_bot:
             return
 
-        # Actually SEE the sticker with Gemini Vision so Olivia reacts to the real meme/expression!
-        visual_desc = await self.stickers.describe_sticker_visual(context.bot, msg.sticker)
-        prompt = f"[User sent a sticker showing: {visual_desc}. React naturally like a real friend in 1 short line.]"
-        await self._respond_conversational(update, context, prompt, force_sticker_consider=True)
+        # 1-call fast sticker vision: attach sticker image directly to Gemini so reply + vision happen in 1 call!
+        emoji_hint = getattr(msg.sticker, "emoji", "") or ""
+        b64, mime = await self.stickers.fetch_sticker_media(context.bot, msg.sticker)
+        prompt = (
+            f"[User sent a sticker{f' ({emoji_hint})' if emoji_hint else ''}. "
+            "React naturally like a real friend in 1 short line — no cringe, no fake-flirt, no stage directions.]"
+        )
+        await self._respond_conversational(
+            update,
+            context,
+            prompt,
+            media_base64=b64,
+            media_mime=mime,
+            force_sticker_consider=False,
+        )
