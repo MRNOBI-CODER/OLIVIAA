@@ -16,6 +16,13 @@ REFUSAL_MARKERS = (
     "i cannot fulfill this request",
     "as an ai",
     "as a language model",
+    "sorry, but i can't continue",
+    "i can't continue",
+    "abusive or violent",
+    "can't assist with that",
+    "cannot assist with that",
+    "against my guidelines",
+    "i'm unable to comply",
 )
 
 
@@ -23,7 +30,8 @@ def _is_robotic_refusal(text: str) -> bool:
     low = (text or "").strip().lower()
     return any(m in low for m in REFUSAL_MARKERS)
 
-GEMINI_FALLBACK_MODEL = "gemini-2.0-flash"
+GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+GROQ_FALLBACK_MODELS = ("qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b")
 GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
 
 
@@ -176,9 +184,13 @@ class AIRouter:
 
         groq_attempts: list[tuple[str, str, str]] = []
         for idx, key in self._ordered_keys(self.groq_keys, self._q_idx):
-            groq_attempts.append((f"groq_k{idx}", self.groq_model, key))
-            if self.groq_model != GROQ_FALLBACK_MODEL:
-                groq_attempts.append((f"groq_fb_k{idx}", GROQ_FALLBACK_MODEL, key))
+            seen_models: set[str] = set()
+            for fb_i, m in enumerate((self.groq_model, *GROQ_FALLBACK_MODELS)):
+                if not m or m in seen_models:
+                    continue
+                seen_models.add(m)
+                tag = f"groq_k{idx}" if fb_i == 0 else f"groq_fb{fb_i}_k{idx}"
+                groq_attempts.append((tag, m, key))
 
         # Fast path: text-only chat tries Groq (ultra-fast crisp Hinglish) first;
         # image/sticker/video/audio ALWAYS tries Gemini multimodal first!
