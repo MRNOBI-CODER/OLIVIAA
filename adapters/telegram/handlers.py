@@ -3,6 +3,7 @@ import base64
 import html
 import io
 import logging
+import os
 import random
 import time
 from datetime import datetime, timedelta, timezone
@@ -170,6 +171,25 @@ class OliviaHandlers:
 
     def _is_owner(self, user_id: int) -> bool:
         return user_id in self.settings.owner_id_set
+
+    def _parse_env_id_set(self, *env_names: str) -> set[int]:
+        ids: set[int] = set()
+        for name in env_names:
+            raw = os.getenv(name, "")
+            for tok in raw.replace(";", ",").split(","):
+                tok = tok.strip()
+                if tok.isdigit():
+                    ids.add(int(tok))
+        return ids
+
+    def _is_aliza(self, user_id: int) -> bool:
+        return user_id in self._parse_env_id_set("ALIZA_USER_ID", "ALIZA_IDS")
+
+    def _is_raj(self, user_id: int) -> bool:
+        raj_ids = self._parse_env_id_set("RAJ_USER_ID", "RAJ_IDS")
+        if raj_ids:
+            return user_id in raj_ids
+        return self._is_owner(user_id)
 
     async def _is_admin(self, user_id: int) -> bool:
         if user_id in self.settings.admin_id_set:
@@ -1803,6 +1823,13 @@ class OliviaHandlers:
 
         user_msg_count = await self.mongo.db.messages_buffer.count_documents({"chat_id": chat.id, "user_id": user.id})
         familiarity = compute_familiarity_label(user_msg_count)
+        effective_user_name = user.first_name or ""
+        if self._is_aliza(user.id):
+            effective_user_name = "Aliza"
+            familiarity = "Bestie (Aliza — Raj's wife & Olivia's equally close, respected individual friend)"
+        elif self._is_raj(user.id):
+            effective_user_name = "Raj"
+            familiarity = "Bestie (Raj — Olivia's close equal friend & Aliza's husband)"
 
         cp_scope = "group" if is_group else "private"
         cp_doc = await self.mongo.db.conversation_checkpoints.find_one(
@@ -1815,7 +1842,7 @@ class OliviaHandlers:
             chat_scope=cp_scope,
             memories=memories,
             checkpoint=cp_doc.get("summary") if cp_doc else None,
-            user_name=user.first_name or "",
+            user_name=effective_user_name,
             user_id=user.id,
             username=user.username or "",
             language=user_doc.get("language", "hinglish"),
