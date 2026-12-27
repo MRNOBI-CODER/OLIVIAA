@@ -163,6 +163,8 @@ class OliviaHandlers:
         self._pending_pack_add: set[int] = set()
         self._msg_since_mem: dict[tuple[int, int], int] = {}
         self._claimed_group_quizzes: set[tuple[int, int]] = set()
+        self._quiz_attempted_users: dict[tuple[int, int], set[int]] = {}
+        self._quiz_rewarded_keys: set[tuple[int, int]] = set()
         self._pending_mod_action: dict[tuple[int, int], dict] = {}
 
     def _is_owner(self, user_id: int) -> bool:
@@ -786,7 +788,7 @@ class OliviaHandlers:
         if not update.message or not update.effective_user:
             return
         q = pick_random_question(update.effective_chat.id if update.effective_chat else 0)
-        caption = f"🎌 𝐀ɴɪᴍᴇ 𝐐ᴜɪᴢ — {q.anime}\n\n{q.question}\n\n💰 Reward: {fmt_cents(QUIZ_REWARD_CENTS)}"
+        caption = f"🎌 {stylize_ego('Anime Quiz')} — {q.anime}\n\n{q.question}\n\n💰 {stylize_ego('Reward')}: {fmt_cents(QUIZ_REWARD_CENTS)}"
         kb = quiz_kb(update.effective_user.id, q.idx, q.options)
         img_url = await fetch_quiz_image_url(q)
         if img_url:
@@ -1142,7 +1144,7 @@ class OliviaHandlers:
             await _safe_edit(query, f"💼 {msg}\n\n" + await self._game_prof_text(query.from_user), reply_markup=game_center_kb(uid))
         elif act == "quiz_new":
             q = pick_random_question()
-            caption = f"🎌 𝐀ɴɪᴍᴇ 𝐐ᴜɪᴢ — {q.anime}\n\n{q.question}\n\n💰 Reward: {fmt_cents(QUIZ_REWARD_CENTS)}"
+            caption = f"🎌 {stylize_ego('Anime Quiz')} — {q.anime}\n\n{q.question}\n\n💰 {stylize_ego('Reward')}: {fmt_cents(QUIZ_REWARD_CENTS)}"
             kb = quiz_kb(uid, q.idx, q.options)
             img_url = await fetch_quiz_image_url(q)
             if img_url and query.message:
@@ -1160,16 +1162,42 @@ class OliviaHandlers:
             choice = int(parts[1])
             if not q:
                 return
+            if query.message:
+                att_key = (chat_id, query.message.message_id)
+                tried = self._quiz_attempted_users.setdefault(att_key, set())
+                if uid in tried:
+                    await query.answer("You have already used your 1 chance for this quiz.", show_alert=True)
+                    return
+                tried.add(uid)
+            reward_key = (uid, q.idx)
             if choice == q.correct:
-                await self.game.reward_quiz(uid, QUIZ_REWARD_CENTS, query.from_user.first_name or "")
-                res_txt = f"🎉 Sahi jawab! ({q.options[q.correct]})\n+{fmt_cents(QUIZ_REWARD_CENTS)} Wallet mein add ho gaye!"
-                if query.message and not is_group:
-                    try:
-                        await query.message.reply_text(res_txt, **effect_kwargs(EFFECT_CONFETTI, True))
-                    except Exception:
-                        pass
+                already_claimed = reward_key in self._quiz_rewarded_keys or bool(
+                    await self.mongo.db.quiz_claims.find_one({"user_id": uid, "q_idx": q.idx})
+                )
+                if already_claimed:
+                    res_txt = (
+                        f"✅ {stylize_ego('Correct Answer')}: {q.options[q.correct]}\n"
+                        f"⚠️ {stylize_ego('Reward Already Claimed')} — you cannot claim this same quiz reward again."
+                    )
+                else:
+                    self._quiz_rewarded_keys.add(reward_key)
+                    await self.mongo.db.quiz_claims.update_one(
+                        {"user_id": uid, "q_idx": q.idx},
+                        {"$set": {"claimed_at": datetime.now(timezone.utc), "chat_id": chat_id}},
+                        upsert=True,
+                    )
+                    await self.game.reward_quiz(uid, QUIZ_REWARD_CENTS, query.from_user.first_name or "")
+                    res_txt = (
+                        f"🎉 {stylize_ego('Correct Answer')}: {q.options[q.correct]}\n"
+                        f"💰 +{fmt_cents(QUIZ_REWARD_CENTS)} added to your Wallet!"
+                    )
+                    if query.message and not is_group:
+                        try:
+                            await query.message.reply_text(res_txt, **effect_kwargs(EFFECT_CONFETTI, True))
+                        except Exception:
+                            pass
             else:
-                res_txt = f"❌ Galat! Sahi jawab tha: {q.options[q.correct]}"
+                res_txt = f"❌ {stylize_ego('Wrong Answer')}\n✅ {stylize_ego('Correct Answer')}: {q.options[q.correct]}"
             await _safe_edit(query, res_txt, reply_markup=game_center_kb(uid))
         elif act == "quiz_gans":
             parts = arg.split("_")
@@ -1178,29 +1206,52 @@ class OliviaHandlers:
                 return
             q_key = (chat_id, query.message.message_id)
             if q_key in self._claimed_group_quizzes:
-                await query.answer("Ye Auto-Quiz already claim ho chuka hai!", show_alert=True)
+                await query.answer("This quiz has already been claimed.", show_alert=True)
                 return
+            tried = self._quiz_attempted_users.setdefault(q_key, set())
+            if uid in tried:
+                await query.answer("You only get 1 chance per quiz!", show_alert=True)
+                return
+            tried.add(uid)
+            if len(self._quiz_attempted_users) > 500:
+                self._quiz_attempted_users.clear()
             q = get_question(int(parts[0]))
             choice = int(parts[1])
             if not q:
                 await query.answer()
                 return
             if choice == q.correct:
+                reward_key = (uid, q.idx)
+                already_claimed = reward_key in self._quiz_rewarded_keys or bool(
+                    await self.mongo.db.quiz_claims.find_one({"user_id": uid, "q_idx": q.idx})
+                )
+                if already_claimed:
+                    await query.answer(
+                        "Correct, but you already claimed this exact quiz reward in another chat!",
+                        show_alert=True,
+                    )
+                    return
                 self._claimed_group_quizzes.add(q_key)
+                self._quiz_rewarded_keys.add(reward_key)
                 if len(self._claimed_group_quizzes) > 500:
                     self._claimed_group_quizzes.clear()
+                await self.mongo.db.quiz_claims.update_one(
+                    {"user_id": uid, "q_idx": q.idx},
+                    {"$set": {"claimed_at": datetime.now(timezone.utc), "chat_id": chat_id}},
+                    upsert=True,
+                )
                 winner = query.from_user.first_name or f"User {uid}"
                 await self.game.reward_quiz(uid, QUIZ_REWARD_CENTS, winner)
-                await query.answer(f"🎉 Sahi jawab! +{fmt_cents(QUIZ_REWARD_CENTS)} mil gaye!", show_alert=False)
+                await query.answer(f"🎉 Correct! +{fmt_cents(QUIZ_REWARD_CENTS)} added!", show_alert=False)
                 await _safe_edit(
                     query,
-                    f"🎌 𝐀ᴜᴛᴏ 𝐀ɴɪᴍᴇ 𝐐ᴜɪᴢ — {q.anime}\n\n"
-                    f"🏆 Winner: {winner}\n"
-                    f"✅ Answer: {q.options[q.correct]}\n"
-                    f"💰 Reward: +{fmt_cents(QUIZ_REWARD_CENTS)} Wallet mein add!",
+                    f"🎌 {stylize_ego('Auto Anime Quiz')} — {q.anime}\n\n"
+                    f"🏆 {stylize_ego('Winner')}: {winner}\n"
+                    f"✅ {stylize_ego('Answer')}: {q.options[q.correct]}\n"
+                    f"💰 {stylize_ego('Reward')}: +{fmt_cents(QUIZ_REWARD_CENTS)} added to Wallet!",
                 )
             else:
-                await query.answer("❌ Galat jawab! Koi aur try karo!", show_alert=False)
+                await query.answer("❌ Wrong answer! Your 1 chance is used.", show_alert=False)
         elif act == "bank":
             acc = await self.game.get_or_create_account(uid, query.from_user.first_name or "")
             if not acc.get("bank_opened"):
@@ -1657,7 +1708,7 @@ class OliviaHandlers:
         # Natural Mind Memory: silently learn from conversation every 2 meaningful messages OR instantly on personal cues!
         pair_key = (chat.id, user.id)
         cnt = self._msg_since_mem.get(pair_key, 0) + 1
-        if has_instant_memory_cue(text) or cnt >= 2:
+        if has_instant_memory_cue(text) or cnt >= 5:
             self._msg_since_mem[pair_key] = 0
             recent_user_docs = (
                 await self.mongo.db.messages_buffer.find({"chat_id": chat.id, "user_id": user.id, "role": "user"})
@@ -1781,9 +1832,15 @@ class OliviaHandlers:
         if self.anti_repeat.is_repetitive(chat.id, reply_text):
             logger.debug("Detected repetitive opener in chat=%s", chat.id)
 
-        # Global Voice Master Switch (controlled from /owner, default OFF)
-        global_voice_on = await self.mongo.get_feature_flag("global_voice_enabled", default=False)
-        want_voice = global_voice_on and (bool(user_doc.get("voice_replies", False)) or force_voice_reply)
+        # Smart Voice Reply: works when user asks for voice, sends a voice note, or has voice_replies enabled
+        low_txt = (text or "").lower()
+        asked_for_voice = any(
+            kw in low_txt for kw in ("voice bhej", "voice note", "bol ke bata", "audio bhej", "awaz suna", "send voice")
+        )
+        global_voice_on = await self.mongo.get_feature_flag("global_voice_enabled", default=True)
+        want_voice = force_voice_reply or (
+            global_voice_on and (bool(user_doc.get("voice_replies", False)) or asked_for_voice)
+        )
         sent_voice = False
         if want_voice:
             try:
@@ -1806,7 +1863,7 @@ class OliviaHandlers:
                     logger.warning("Voice reply send failed (%s), sending text.", exc)
 
         if not sent_voice:
-            await send_human_reply(msg, reply_text, quote=is_group and is_reply_to_bot)
+            await send_human_reply(msg, reply_text, quote=is_group)
 
         # Smart Visual Sticker Reply (only when situation genuinely matches a learned sticker)
         sticker_file_id = await self.stickers.pick_smart_sticker(
@@ -2004,11 +2061,24 @@ class OliviaHandlers:
         reply = getattr(msg, "reply_to_message", None)
         if reply is not None:
             try:
+                replied_vid = getattr(reply, "video", None) or getattr(reply, "video_note", None) or getattr(reply, "animation", None)
                 if getattr(reply, "photo", None):
                     photo_file = await reply.photo[-1].get_file()
                     raw = await photo_file.download_as_bytearray()
                     media_b64 = base64.b64encode(bytes(raw)).decode("ascii")
                     media_mime = "image/jpeg"
+                elif replied_vid is not None:
+                    fsize = getattr(replied_vid, "file_size", 0) or 0
+                    if not fsize or fsize <= MAX_INLINE_VIDEO_BYTES:
+                        vid_file = await replied_vid.get_file()
+                        raw = await vid_file.download_as_bytearray()
+                        media_b64 = base64.b64encode(bytes(raw)).decode("ascii")
+                        media_mime = getattr(replied_vid, "mime_type", None) or "video/mp4"
+                    elif getattr(replied_vid, "thumbnail", None):
+                        th_file = await replied_vid.thumbnail.get_file()
+                        raw = await th_file.download_as_bytearray()
+                        media_b64 = base64.b64encode(bytes(raw)).decode("ascii")
+                        media_mime = "image/jpeg"
                 elif (
                     getattr(reply, "sticker", None)
                     and not getattr(reply.sticker, "is_animated", False)
@@ -2071,7 +2141,7 @@ class OliviaHandlers:
         mime = "video/mp4"
         try:
             file_size = getattr(media_obj, "file_size", 0) or 0
-            if file_size and file_size <= MAX_INLINE_VIDEO_BYTES:
+            if not file_size or file_size <= MAX_INLINE_VIDEO_BYTES:
                 tg_file = await media_obj.get_file()
                 raw = await tg_file.download_as_bytearray()
                 b64 = base64.b64encode(bytes(raw)).decode("ascii")
