@@ -165,6 +165,7 @@ class OliviaHandlers:
         self._claimed_group_quizzes: set[tuple[int, int]] = set()
         self._quiz_attempted_users: dict[tuple[int, int], set[int]] = {}
         self._quiz_rewarded_keys: set[tuple[int, int]] = set()
+        self._last_media: dict[tuple[int, int], tuple[str, str, float]] = {}
         self._pending_mod_action: dict[tuple[int, int], dict] = {}
 
     def _is_owner(self, user_id: int) -> bool:
@@ -277,7 +278,7 @@ class OliviaHandlers:
         if tab == "stickers":
             packs = await self.stickers.list_packs()
             total = await self.mongo.db.stickers_bank.count_documents({})
-            auto_learn = await self.mongo.get_feature_flag("auto_learn_stickers", default=True)
+            auto_learn = await self.mongo.get_feature_flag("auto_learn_stickers", default=False)
             pack_lines = [f"• `{p['_id']}` ({p['count']} stickers)" for p in packs] or ["Abhi koi pack add nahi hai."]
             return (
                 "🎭 𝐒ᴍᴀʀᴛ 𝐒ᴛɪᴄᴋᴇʀ 𝐁ʀᴀɪɴ (Gemini Vision)\n\n"
@@ -1678,6 +1679,17 @@ class OliviaHandlers:
         if self.dedupe.seen_or_mark(dedupe_key):
             return
 
+        # Cache recent photo/video per (chat, user) for 90s so follow-ups like "isme kya hai?" work even without Reply
+        media_key = (chat.id, user.id)
+        if media_base64 and media_mime:
+            self._last_media[media_key] = (media_base64, media_mime, time.monotonic())
+        else:
+            low_q = (text or "").lower()
+            if any(k in low_q for k in ("isme kya", "ismai ky", "usmai", "usme kya", "ky h", "kya h", "video mai", "photo mai")):
+                cached = self._last_media.get(media_key)
+                if cached and (time.monotonic() - cached[2]) <= 90.0:
+                    media_base64, media_mime = cached[0], cached[1]
+
         is_group = chat.type in ("group", "supergroup")
         now = datetime.now(timezone.utc)
         user_doc = await self._ensure_user(user)
@@ -1736,6 +1748,11 @@ class OliviaHandlers:
             and msg.reply_to_message.from_user
             and msg.reply_to_message.from_user.id == context.bot.id
         )
+        is_reply_to_other = bool(
+            msg.reply_to_message
+            and msg.reply_to_message.from_user
+            and msg.reply_to_message.from_user.id != context.bot.id
+        )
 
         if is_group and not force_search:
             should, reason = self.reply_gate.should_reply(
@@ -1743,6 +1760,7 @@ class OliviaHandlers:
                 user_id=user.id,
                 text=text,
                 is_reply_to_bot=is_reply_to_bot,
+                is_reply_to_other=is_reply_to_other,
                 frequency_override=(grp_doc or {}).get("chat_frequency"),
             )
             if not should:
@@ -1832,15 +1850,8 @@ class OliviaHandlers:
         if self.anti_repeat.is_repetitive(chat.id, reply_text):
             logger.debug("Detected repetitive opener in chat=%s", chat.id)
 
-        # Smart Voice Reply: works when user asks for voice, sends a voice note, or has voice_replies enabled
-        low_txt = (text or "").lower()
-        asked_for_voice = any(
-            kw in low_txt for kw in ("voice bhej", "voice note", "bol ke bata", "audio bhej", "awaz suna", "send voice")
-        )
-        global_voice_on = await self.mongo.get_feature_flag("global_voice_enabled", default=True)
-        want_voice = force_voice_reply or (
-            global_voice_on and (bool(user_doc.get("voice_replies", False)) or asked_for_voice)
-        )
+        # Outbound TTS voice replies disabled for maximum naturalness & speed (inbound voice STT still works!)
+        want_voice = False
         sent_voice = False
         if want_voice:
             try:
@@ -2214,7 +2225,7 @@ class OliviaHandlers:
             return
 
         # Optional background auto-learning of user-sent stickers
-        if await self.mongo.get_feature_flag("auto_learn_stickers", default=True):
+        if await self.mongo.get_feature_flag("auto_learn_stickers", default=False):
             asyncio.create_task(self.stickers.learn_sticker(context.bot, msg.sticker, source="auto"))
 
         is_group = chat.type in ("group", "supergroup")
