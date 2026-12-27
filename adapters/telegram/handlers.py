@@ -4,6 +4,7 @@ import html
 import io
 import logging
 import os
+from pathlib import Path
 import random
 import time
 from datetime import datetime, timedelta, timezone
@@ -175,8 +176,20 @@ class OliviaHandlers:
 
     def _parse_env_id_set(self, *env_names: str) -> set[int]:
         ids: set[int] = set()
+        env_file_vals: dict[str, str] = {}
+        try:
+            env_path = Path(".env")
+            if env_path.exists():
+                for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    env_file_vals[k.strip()] = v.strip().strip('"').strip("'")
+        except Exception:
+            pass
         for name in env_names:
-            raw = os.getenv(name, "")
+            raw = os.getenv(name, "") or env_file_vals.get(name, "")
             for tok in raw.replace(";", ",").split(","):
                 tok = tok.strip()
                 if tok.isdigit():
@@ -300,13 +313,25 @@ class OliviaHandlers:
             packs = await self.stickers.list_packs()
             total = await self.mongo.db.stickers_bank.count_documents({})
             auto_learn = await self.mongo.get_feature_flag("auto_learn_stickers", default=False)
-            pack_lines = [f"• `{p['_id']}` ({p['count']} stickers)" for p in packs] or ["Abhi koi pack add nahi hai."]
+            pack_lines = []
+            for p_doc in packs:
+                pname = str(p_doc.get("_id") or "custom")
+                cnt = p_doc.get("count", 0)
+                if pname != "custom":
+                    pack_lines.append(
+                        f'• <a href="https://t.me/addstickers/{html.escape(pname)}">{html.escape(pname)}</a> ({cnt}) — <code>/delpack {html.escape(pname)}</code>'
+                    )
+                else:
+                    pack_lines.append(f"• <code>custom</code> ({cnt}) — <code>/delpack custom</code>")
+            if not pack_lines:
+                pack_lines = ["No sticker packs saved yet."]
             return (
                 "🎭 𝐒ᴍᴀʀᴛ 𝐒ᴛɪᴄᴋᴇʀ 𝐁ʀᴀɪɴ (Gemini Vision)\n\n"
                 f"Total Learned Stickers: {total}\n"
                 f"Auto-Learn User Stickers: {'✅ ON' if auto_learn else '⚪ OFF'}\n\n"
-                "Saved Packs:\n" + "\n".join(pack_lines) + "\n\n"
-                "Commands: `/addpack <pack_name_or_reply>` | `/delpack <pack_name>`"
+                "Saved Packs (tap any name to preview all stickers!):\n"
+                + "\n".join(pack_lines)
+                + "\n\nTap <code>/delpack ...</code> to copy & delete any pack."
             )
         if tab == "shop":
             items = await self.game.list_catalog()
@@ -721,7 +746,7 @@ class OliviaHandlers:
         await self._send_pfp_card(update, context)
 
     async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message or not update.effective_user:
+        if not update.message or not update.effective_user or not self._is_owner(update.effective_user.id):
             return
         doc = await self._ensure_user(update.effective_user)
         await update.message.reply_text(
@@ -1059,9 +1084,13 @@ class OliviaHandlers:
         elif act == "profile":
             await _safe_edit(query, await self._profile_text(query.from_user), reply_markup=profile_kb(uid))
         elif act == "settings":
+            if not self._is_owner(uid):
+                return
             doc = await self._ensure_user(query.from_user)
             await _safe_edit(query, f"⚙ {title('settings')}", reply_markup=settings_kb(uid, doc))
         elif act == "set_lang":
+            if not self._is_owner(uid):
+                return
             doc = await self._ensure_user(query.from_user)
             cur = doc.get("language", "hinglish")
             nxt = LANG_CYCLE[(LANG_CYCLE.index(cur) + 1) % len(LANG_CYCLE)] if cur in LANG_CYCLE else "hinglish"
@@ -1069,6 +1098,8 @@ class OliviaHandlers:
             doc["language"] = nxt
             await _safe_edit(query, f"⚙ {title('settings')} — Language: {nxt.title()}", reply_markup=settings_kb(uid, doc))
         elif act == "set_style":
+            if not self._is_owner(uid):
+                return
             doc = await self._ensure_user(query.from_user)
             cur = doc.get("response_style", "natural")
             nxt = STYLE_CYCLE[(STYLE_CYCLE.index(cur) + 1) % len(STYLE_CYCLE)] if cur in STYLE_CYCLE else "natural"
@@ -1076,18 +1107,24 @@ class OliviaHandlers:
             doc["response_style"] = nxt
             await _safe_edit(query, f"⚙ {title('settings')} — Style: {nxt.title()}", reply_markup=settings_kb(uid, doc))
         elif act == "tog_voice":
+            if not self._is_owner(uid):
+                return
             doc = await self._ensure_user(query.from_user)
             new_val = not doc.get("voice_replies", False)
             await self.mongo.db.users.update_one({"user_id": uid}, {"$set": {"voice_replies": new_val}})
             doc["voice_replies"] = new_val
             await _safe_edit(query, f"⚙ {title('settings')} — Voice Replies: {'ON' if new_val else 'OFF'}", reply_markup=settings_kb(uid, doc))
         elif act == "tog_pro":
+            if not self._is_owner(uid):
+                return
             doc = await self._ensure_user(query.from_user)
             new_opt_out = not doc.get("proactive_opt_out", False)
             await self.mongo.db.users.update_one({"user_id": uid}, {"$set": {"proactive_opt_out": new_opt_out}})
             doc["proactive_opt_out"] = new_opt_out
             await _safe_edit(query, f"⚙ {title('settings')}", reply_markup=settings_kb(uid, doc))
         elif act == "tog_fol":
+            if not self._is_owner(uid):
+                return
             doc = await self._ensure_user(query.from_user)
             new_val = not doc.get("followup_enabled", True)
             await self.mongo.db.users.update_one({"user_id": uid}, {"$set": {"followup_enabled": new_val}})
@@ -1489,7 +1526,7 @@ class OliviaHandlers:
             else:
                 g_voice = await self.mongo.get_feature_flag("global_voice_enabled", default=False)
                 kb = owner_kb(uid, self.maintenance, global_voice=g_voice)
-            await _safe_edit(query, await self._owner_text(tab), reply_markup=kb)
+            await _safe_edit(query, await self._owner_text(tab), reply_markup=kb, parse_mode=ParseMode.HTML if tab == "stickers" else None)
         elif act == "owner_voice_tog":
             if not self._is_owner(uid):
                 return
@@ -1519,7 +1556,7 @@ class OliviaHandlers:
             cur = await self.mongo.get_feature_flag("auto_learn_stickers", default=True)
             nxt = not cur
             await self.mongo.set_feature_flag("auto_learn_stickers", nxt)
-            await _safe_edit(query, await self._owner_text("stickers"), reply_markup=owner_stickers_kb(uid, nxt))
+            await _safe_edit(query, await self._owner_text("stickers"), reply_markup=owner_stickers_kb(uid, nxt), parse_mode=ParseMode.HTML)
         elif act == "om_pick":
             if not self._is_owner(uid) or arg not in MEDIA_SLOTS:
                 return
@@ -1816,36 +1853,38 @@ class OliviaHandlers:
         if self.settings.enable_web_search and (force_search or needs_live_search(text)):
             search_ctx = await quick_web_search(text)
 
-        hist_docs = (
-            await self.mongo.db.messages_buffer.find({"chat_id": chat.id})
-            .sort("created_at", -1)
-            .limit(18)
-            .to_list(length=18)
+        mem_query = build_memory_query(user.id, chat.id, is_group)
+        cp_scope = "group" if is_group else "private"
+        # Parallelize all MongoDB + reality context reads into 1 single round-trip for instant replies!
+        hist_docs, raw_mems, user_msg_count, cp_doc, fup_doc, base_reality = await asyncio.gather(
+            self.mongo.db.messages_buffer.find({"chat_id": chat.id}).sort("created_at", -1).limit(18).to_list(length=18),
+            self.mongo.db.memories.find(mem_query).sort("importance", -1).limit(40).to_list(length=40),
+            self.mongo.db.messages_buffer.count_documents({"chat_id": chat.id, "user_id": user.id}),
+            self.mongo.db.conversation_checkpoints.find_one({"user_id": user.id, "scope": cp_scope, "chat_id": chat.id}),
+            self.mongo.db.user_followups.find_one({"user_id": user.id, "asked": False}),
+            build_live_reality_context(),
         )
         hist_docs.reverse()
         history = [{"role": d["role"], "content": d["content"]} for d in hist_docs[:-1]]
-
-        # Strong natural mind recall (preserves core identity facts + top relevant memories)
-        mem_query = build_memory_query(user.id, chat.id, is_group)
-        raw_mems = await self.mongo.db.memories.find(mem_query).sort("importance", -1).limit(40).to_list(length=40)
         memories = rank_relevant_memories(raw_mems, text, limit=15)
 
-        user_msg_count = await self.mongo.db.messages_buffer.count_documents({"chat_id": chat.id, "user_id": user.id})
         familiarity = compute_familiarity_label(user_msg_count)
         effective_user_name = user.first_name or ""
+        confirmed_note = ""
         if self._is_aliza(user.id):
             effective_user_name = "Aliza"
             familiarity = "Bestie (Aliza — Raj's wife & Olivia's equally close, respected individual friend)"
+            confirmed_note = "\n- CONFIRMED IDENTITY: You are talking to ALIZA (Raj's wife & your close bestie). ALWAYS recognize her immediately as Aliza!"
         elif self._is_raj(user.id):
             effective_user_name = "Raj"
             familiarity = "Bestie (Raj — Olivia's close equal friend & Aliza's husband)"
+            memories = [
+                m for m in memories
+                if not any(bad in m.lower() for bad in ("roshan", "scenery natural", "name is acha", "naam acha", "nikal"))
+            ]
+            confirmed_note = "\n- CONFIRMED IDENTITY: You are talking to RAJ (your close equal friend & Aliza's husband). NEVER call him Roshan, Scenery natural, or Acha!"
 
-        cp_scope = "group" if is_group else "private"
-        cp_doc = await self.mongo.db.conversation_checkpoints.find_one(
-            {"user_id": user.id, "scope": cp_scope, "chat_id": chat.id}
-        )
-
-        reality_ctx = await build_live_reality_context()
+        reality_ctx = base_reality + confirmed_note
         # Group Drama Awareness: give Olivia the last 10 GC messages with sender names explicitly
         if is_group and hist_docs[:-1]:
             gc_lines = [d.get("content", "")[:140] for d in hist_docs[-11:-1] if d.get("content")]
@@ -1853,7 +1892,6 @@ class OliviaHandlers:
                 reality_ctx += "\n- Recent Group Chat conversation (read the room & ongoing drama/jokes):\n  " + "\n  ".join(gc_lines)
 
         # Next-Day Follow-Up check (ask naturally once if user mentioned an exam/health/event >= 6h ago)
-        fup_doc = await self.mongo.db.user_followups.find_one({"user_id": user.id, "asked": False})
         if fup_doc and fup_doc.get("created_at"):
             created_utc = ensure_utc(fup_doc["created_at"])
             if created_utc and (now - created_utc) >= timedelta(hours=6):
@@ -1889,10 +1927,17 @@ class OliviaHandlers:
             logger.exception("AI generation failed for chat=%s: %s", chat.id, exc)
             if self.tg_logger:
                 asyncio.create_task(self.tg_logger.log_error(context.bot, f"AI error (chat={chat.id})", exc))
-            fallback = "Ek sec yaar, network thoda slow lag raha hai... abhi dobara bhej na."
-            if self._is_owner(user.id):
-                fallback += f"\n\n[Owner debug: {str(exc)[:180]}]\nRun /testai to check keys."
-            await msg.reply_text(fallback)
+            else:
+                # If no logger group is set, quietly notify primary owner in private DM only
+                for oid in self.settings.owner_id_set:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=oid,
+                            text=f"🚨 AI Error (chat={chat.id}): {str(exc)[:220]}\nRun /testai to check keys.",
+                        )
+                    except Exception:
+                        pass
+            # NEVER expose robotic error/debug messages to normal users or group chats!
             return
 
         if not reply_text:
@@ -2015,7 +2060,7 @@ class OliviaHandlers:
                         )
                         done_ctx = f"Successfully muted {tname} for {mins} minutes."
                 except Exception as exc:
-                    await msg.reply_text(f"Arre mujhse nahi ho paya, lagta hai mujhe group mein admin permission nahi mili hai ({str(exc)[:80]})")
+                    await msg.reply_text("Arre mujhse nahi ho paya, lagta hai mujhe group mein admin permission nahi mili hai.")
                     return True
                 try:
                     r = await self.router.generate(
