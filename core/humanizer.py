@@ -36,17 +36,21 @@ def strip_ai_slop(text: str) -> str:
 
 
 def compute_typing_delay(text: str) -> float:
-    base = 0.25
-    per_char = min(len(text) * 0.005, 0.65)
-    jitter = random.uniform(-0.05, 0.12)
-    return max(0.2, min(1.0, base + per_char + jitter))
+    base = 0.10
+    per_char = min(len(text) * 0.002, 0.22)
+    jitter = random.uniform(-0.02, 0.05)
+    return max(0.08, min(0.35, base + per_char + jitter))
 
 
 def chunk_reply(text: str, max_chunks: int = 3) -> list[str]:
     clean = text.strip()
     if not clean:
         return []
-    if len(clean) <= 110 and "\n\n" not in clean:
+    if "\n\n" not in clean and len(clean) <= 110:
+        # Naturally split 2-line replies (single newline) into 2 crisp texting bubbles when both lines are substantial
+        lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+        if len(lines) == 2 and min(len(lines[0]), len(lines[1])) >= 8:
+            return lines
         return [clean]
 
     parts = [p.strip() for p in re.split(r"\n{2,}", clean) if p.strip()]
