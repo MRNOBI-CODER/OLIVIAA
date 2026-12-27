@@ -54,9 +54,23 @@ def rank_relevant_memories(docs: list[dict[str, Any]], query_text: str, limit: i
     return [text for _, text in scored[:limit]]
 
 
+FOLLOWUP_PATTERNS = re.compile(
+    r"\b(exam|paper|test|interview|tabiyat|bukhar|sick|bimar|result|trip|travel|flight|train|doctor|fever|headache|kal )\b",
+    re.IGNORECASE,
+)
+
+
+def has_followup_cue(text: str) -> bool:
+    """Detect events/health/exams Olivia should naturally ask about in a future chat."""
+    cleaned = (text or "").strip()
+    return len(cleaned) >= 8 and bool(FOLLOWUP_PATTERNS.search(cleaned))
+
+
 def compute_familiarity_label(message_count: int) -> str:
-    if message_count >= 40:
-        return "Close Bestie ❤️"
-    if message_count >= 12:
-        return "Good Friend ✨"
-    return "New Friend 🌱"
+    if message_count >= 50:
+        return "Bestie"
+    if message_count >= 20:
+        return "Close Dost"
+    if message_count >= 5:
+        return "Friend"
+    return "Stranger"
