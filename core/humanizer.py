@@ -36,10 +36,10 @@ def strip_ai_slop(text: str) -> str:
 
 
 def compute_typing_delay(text: str) -> float:
-    base = 0.6
-    per_char = min(len(text) * 0.018, 2.4)
-    jitter = random.uniform(-0.15, 0.35)
-    return max(0.5, min(3.5, base + per_char + jitter))
+    base = 0.25
+    per_char = min(len(text) * 0.005, 0.65)
+    jitter = random.uniform(-0.05, 0.12)
+    return max(0.2, min(1.0, base + per_char + jitter))
 
 
 def chunk_reply(text: str, max_chunks: int = 3) -> list[str]:
