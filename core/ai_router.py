@@ -7,6 +7,22 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+
+REFUSAL_MARKERS = (
+    "i'm sorry, but i can't comply",
+    "i cannot comply",
+    "i can't comply",
+    "i'm sorry, i can't help with that",
+    "i cannot fulfill this request",
+    "as an ai",
+    "as a language model",
+)
+
+
+def _is_robotic_refusal(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return any(m in low for m in REFUSAL_MARKERS)
+
 GEMINI_FALLBACK_MODEL = "gemini-2.0-flash"
 GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
 
@@ -217,6 +233,12 @@ class AIRouter:
                         history=history,
                         user_message=user_message,
                     )
+                # If Groq hits an overly strict English refusal on playful Hinglish slang (e.g. "marja"),
+                # fall through to Gemini so Olivia stays natural and in character!
+                if _is_robotic_refusal(text) and any(t[0].startswith("gemini") for t in attempts):
+                    logger.warning("Provider %s returned robotic refusal; falling back to next provider.", tag)
+                    last_error = RuntimeError(f"{tag} returned robotic refusal")
+                    continue
                 latency_ms = int((time.monotonic() - start) * 1000)
                 self.breaker.record_success(tag)
                 self.last_errors.pop(tag, None)
