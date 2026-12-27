@@ -53,12 +53,13 @@ async def _synthesize_elevenlabs(text: str, api_key: str, voice_id: str, timeout
 
 async def synthesize_voice_bytes(
     text: str,
-    voice_name: str = "hi-IN-SwaraNeural",
+    voice_name: str = "en-IN-NeerjaNeural",
     elevenlabs_api_key: str = "",
     elevenlabs_voice_id: str = "",
 ) -> bytes | None:
     """Synthesize natural Indian female speech — ElevenLabs primary, edge-tts free fallback."""
-    clean = EMOJI_STRIP.sub(" ", text or "").strip()
+    stripped = re.sub(r"[*_`~]+", "", text or "")
+    clean = EMOJI_STRIP.sub(" ", stripped).strip()
     clean = re.sub(r"\s{2,}", " ", clean)
     if not clean:
         return None
@@ -73,7 +74,7 @@ async def synthesize_voice_bytes(
     try:
         import edge_tts
 
-        communicate = edge_tts.Communicate(clean, voice=voice_name, rate="+2%", pitch="+2Hz")
+        communicate = edge_tts.Communicate(clean, voice=voice_name, rate="+4%", pitch="+2Hz")
         buf = io.BytesIO()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
