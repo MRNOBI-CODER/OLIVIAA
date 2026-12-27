@@ -8,7 +8,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 GEMINI_FALLBACK_MODEL = "gemini-2.0-flash"
-GROQ_FALLBACK_MODEL = "llama-3.1-8b-instant"
+GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
 
 
 @dataclass
@@ -101,7 +101,7 @@ class AIRouter:
         gemini_api_key: str = "",
         gemini_model: str = "gemini-2.5-flash",
         groq_api_key: str = "",
-        groq_model: str = "llama-3.3-70b-versatile",
+        groq_model: str = "openai/gpt-oss-120b",
         timeout_seconds: float = 30.0,
         gemini_api_keys: list[str] | None = None,
         groq_api_keys: list[str] | None = None,
@@ -117,7 +117,7 @@ class AIRouter:
             self.groq_keys.insert(0, groq_api_key.strip())
 
         self.gemini_model = gemini_model.strip() or "gemini-2.5-flash"
-        self.groq_model = groq_model.strip() or "llama-3.3-70b-versatile"
+        self.groq_model = groq_model.strip() or "openai/gpt-oss-120b"
         self.openrouter_api_key = openrouter_api_key.strip()
         self.openrouter_model = openrouter_model.strip() or "meta-llama/llama-3.3-70b-instruct:free"
         self.timeout_seconds = timeout_seconds
@@ -173,12 +173,9 @@ class AIRouter:
             attempts.extend(groq_attempts)
             attempts.extend(gemini_attempts)
 
-        # 3) OpenRouter fallback
-        if self.openrouter_api_key:
-            attempts.append(("openrouter", self.openrouter_model, self.openrouter_api_key))
-
+        # Gemini + Groq dual-engine only (OpenRouter removed for reliability & speed)
         if not attempts:
-            raise RuntimeError("No AI API key configured! Set GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY.")
+            raise RuntimeError("No AI API key configured! Set GEMINI_API_KEYS or GROQ_API_KEYS.")
 
         last_error: Exception | None = None
         for tag, model, api_key in attempts:
@@ -313,6 +310,8 @@ class AIRouter:
         gen_config: dict[str, Any] = {"temperature": 0.9, "maxOutputTokens": 1024}
         if "2.5" in model:
             gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+        elif "gemini-3" in model:
+            gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
 
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
