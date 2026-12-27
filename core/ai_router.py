@@ -23,6 +23,14 @@ REFUSAL_MARKERS = (
     "cannot assist with that",
     "against my guidelines",
     "i'm unable to comply",
+    "promote violence",
+    "harmful or violent",
+    "violent content",
+    "i can't engage",
+    "cannot encourage",
+    "i'm not able to",
+    "self-harm",
+    "threaten violence",
 )
 
 
@@ -147,6 +155,15 @@ class AIRouter:
         self.timeout_seconds = timeout_seconds
         self.breaker = ProviderCircuitBreaker()
         self.last_errors: dict[str, str] = {}
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout_seconds, connect=8.0),
+                limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
+            )
+        return self._http_client
         self._g_idx = 0
         self._q_idx = 0
 
@@ -204,6 +221,13 @@ class AIRouter:
         # Gemini + Groq dual-engine only (OpenRouter removed for reliability & speed)
         if not attempts:
             raise RuntimeError("No AI API key configured! Set GEMINI_API_KEYS or GROQ_API_KEYS.")
+
+        # If every provider's circuit breaker is open at once, reset and try all of them
+        # instead of failing immediately with "All AI providers failed: None"!
+        if attempts and all(self.breaker.is_open(tag) for tag, _, _ in attempts):
+            logger.warning("All provider circuits were open; resetting breakers to probe live providers.")
+            for tag, _, _ in attempts:
+                self.breaker.record_success(tag)
 
         last_error: Exception | None = None
         for tag, model, api_key in attempts:
@@ -344,6 +368,8 @@ class AIRouter:
         gen_config: dict[str, Any] = {"temperature": 0.9, "maxOutputTokens": 1024}
         if "2.5" in model:
             gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+        elif "flash-lite" in model:
+            gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
         elif "gemini-3" in model:
             gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
 
@@ -353,12 +379,12 @@ class AIRouter:
             "generationConfig": gen_config,
         }
         timeout = max(self.timeout_seconds, 45.0) if (media_base64 and media_mime.startswith("video/")) else self.timeout_seconds
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(url, json=payload)
-            if resp.status_code >= 400:
-                detail = resp.text[:250].replace("\n", " ")
-                raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
-            data = resp.json()
+        client = self._get_client()
+        resp = await client.post(url, json=payload, timeout=timeout)
+        if resp.status_code >= 400:
+            detail = resp.text[:250].replace("\n", " ")
+            raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+        data = resp.json()
         return _extract_gemini_text(data)
 
     async def _call_openai_compat(
@@ -384,12 +410,12 @@ class AIRouter:
             "temperature": 0.9,
             "max_tokens": 700,
         }
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                detail = resp.text[:250].replace("\n", " ")
-                raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
-            data = resp.json()
+        client = self._get_client()
+        resp = await client.post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
+        if resp.status_code >= 400:
+            detail = resp.text[:250].replace("\n", " ")
+            raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+        data = resp.json()
         choices = data.get("choices") or []
         if not choices:
             raise ValueError("Provider returned empty choices")
