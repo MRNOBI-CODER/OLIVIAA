@@ -170,6 +170,8 @@ class OliviaHandlers:
         self._quiz_rewarded_keys: set[tuple[int, int]] = set()
         self._last_media: dict[tuple[int, int], tuple[str, str, float]] = {}
         self._pending_mod_action: dict[tuple[int, int], dict] = {}
+        self._global_chat_cache: tuple[bool, float] = (True, 0.0)
+        self._seen_media_groups: dict[str, float] = {}
 
     def _is_owner(self, user_id: int) -> bool:
         return user_id in self.settings.owner_id_set
@@ -1712,6 +1714,15 @@ class OliviaHandlers:
         except Exception:
             pass
 
+    async def _is_global_chat_enabled(self) -> bool:
+        val, ts = self._global_chat_cache
+        now_m = time.monotonic()
+        if (now_m - ts) < 30.0:
+            return val
+        val = await self.mongo.get_feature_flag("global_chat_enabled", default=True)
+        self._global_chat_cache = (bool(val), now_m)
+        return bool(val)
+
     async def _respond_conversational(
         self,
         update: Update,
@@ -1722,6 +1733,7 @@ class OliviaHandlers:
         force_search: bool = False,
         force_voice_reply: bool = False,
         force_sticker_consider: bool = False,
+        force_reply: bool = False,
     ) -> None:
         msg = update.message
         user = update.effective_user
@@ -1730,7 +1742,7 @@ class OliviaHandlers:
             return
         if self.maintenance and not self._is_owner(user.id):
             return
-        if not await self.mongo.get_feature_flag("global_chat_enabled", default=True) and not self._is_owner(user.id):
+        if not self._is_owner(user.id) and not await self._is_global_chat_enabled():
             return
 
         dedupe_key = f"{update.update_id}:{chat.id}:{msg.message_id}"
@@ -1750,29 +1762,37 @@ class OliviaHandlers:
 
         is_group = chat.type in ("group", "supergroup")
         now = datetime.now(timezone.utc)
-        user_doc = await self._ensure_user(user)
-
-        grp_doc = None
         if is_group:
-            grp_doc = await self._ensure_group(chat)
+            user_doc, grp_doc = await asyncio.gather(
+                self._ensure_user(user),
+                self._ensure_group(chat),
+            )
             if not grp_doc.get("chat_enabled", True):
                 return
+        else:
+            user_doc = await self._ensure_user(user)
+            grp_doc = None
 
-        await self.mongo.db.messages_buffer.insert_one({
-            "chat_id": chat.id,
-            "user_id": user.id,
-            "sender_name": user.first_name or "User",
-            "role": "user",
-            "content": f"{user.first_name or 'User'}: {text}" if is_group else text,
-            "created_at": now,
-        })
+        # Fire-and-forget incoming message log so DB writes never add latency to replies
+        asyncio.create_task(
+            self.mongo.db.messages_buffer.insert_one({
+                "chat_id": chat.id,
+                "user_id": user.id,
+                "sender_name": user.first_name or "User",
+                "role": "user",
+                "content": f"{user.first_name or 'User'}: {text}" if is_group else text,
+                "created_at": now,
+            })
+        )
 
-        # Next-day follow-up capture: remember exams, health, interviews, trips to ask about next time!
+        # Next-day follow-up capture (non-blocking)
         if has_followup_cue(text):
-            await self.mongo.db.user_followups.update_one(
-                {"user_id": user.id, "asked": False},
-                {"$set": {"topic": text[:160], "created_at": now, "asked": False}},
-                upsert=True,
+            asyncio.create_task(
+                self.mongo.db.user_followups.update_one(
+                    {"user_id": user.id, "asked": False},
+                    {"$set": {"topic": text[:160], "created_at": now, "asked": False}},
+                    upsert=True,
+                )
             )
 
         # Auto-capture user birthday for exact 12:01 AM IST AI wish!
@@ -1820,7 +1840,7 @@ class OliviaHandlers:
             and msg.reply_to_message.from_user.id != context.bot.id
         )
 
-        if is_group and not force_search:
+        if is_group and not force_search and not force_reply:
             should, reason = self.reply_gate.should_reply(
                 chat_id=chat.id,
                 user_id=user.id,
@@ -1833,20 +1853,23 @@ class OliviaHandlers:
                 logger.debug("Group msg skipped (%s) chat=%s", reason, chat.id)
                 return
 
-        # Live mood update based on emotional cues
+        # Show typing indicator IMMEDIATELY so user sees instant responsiveness while DB + AI run!
+        async def _send_typing() -> None:
+            try:
+                await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.TYPING)
+            except Exception:
+                pass
+        asyncio.create_task(_send_typing())
+
         shifted = infer_mood_shift(text, now=now)
         if shifted:
-            await self.mongo.db.mood_states.update_one(
-                {"chat_id": chat.id},
-                {"$set": {**shifted, "chat_id": chat.id}},
-                upsert=True,
+            asyncio.create_task(
+                self.mongo.db.mood_states.update_one(
+                    {"chat_id": chat.id},
+                    {"$set": {**shifted, "chat_id": chat.id}},
+                    upsert=True,
+                )
             )
-            mood = shifted
-        else:
-            mood_doc = await self.mongo.db.mood_states.find_one({"chat_id": chat.id})
-            mood = apply_decay(mood_doc, now=now)
-
-        asyncio.create_task(self._maybe_react(msg, mood.get("primary_mood", "normal")))
 
         # Optional live web search for current news/weather/cricket/facts
         search_ctx = ""
@@ -1855,18 +1878,27 @@ class OliviaHandlers:
 
         mem_query = build_memory_query(user.id, chat.id, is_group)
         cp_scope = "group" if is_group else "private"
-        # Parallelize all MongoDB + reality context reads into 1 single round-trip for instant replies!
-        hist_docs, raw_mems, user_msg_count, cp_doc, fup_doc, base_reality = await asyncio.gather(
-            self.mongo.db.messages_buffer.find({"chat_id": chat.id}).sort("created_at", -1).limit(18).to_list(length=18),
-            self.mongo.db.memories.find(mem_query).sort("importance", -1).limit(40).to_list(length=40),
+        include_trends = len((text or "").strip()) >= 15 and not media_base64
+
+        async def _noop_mood():
+            return None
+
+        # Single parallel round-trip for ALL DB reads + 0ms cached reality context!
+        mood_doc, hist_docs, raw_mems, user_msg_count, cp_doc, fup_doc, base_reality = await asyncio.gather(
+            _noop_mood() if shifted else self.mongo.db.mood_states.find_one({"chat_id": chat.id}),
+            self.mongo.db.messages_buffer.find({"chat_id": chat.id}).sort("created_at", -1).limit(16).to_list(length=16),
+            self.mongo.db.memories.find(mem_query).sort("importance", -1).limit(30).to_list(length=30),
             self.mongo.db.messages_buffer.count_documents({"chat_id": chat.id, "user_id": user.id}),
             self.mongo.db.conversation_checkpoints.find_one({"user_id": user.id, "scope": cp_scope, "chat_id": chat.id}),
             self.mongo.db.user_followups.find_one({"user_id": user.id, "asked": False}),
-            build_live_reality_context(),
+            build_live_reality_context(include_trends=include_trends),
         )
+        mood = shifted if shifted else apply_decay(mood_doc, now=now)
+        asyncio.create_task(self._maybe_react(msg, mood.get("primary_mood", "normal")))
+
         hist_docs.reverse()
-        history = [{"role": d["role"], "content": d["content"]} for d in hist_docs[:-1]]
-        memories = rank_relevant_memories(raw_mems, text, limit=15)
+        history = [{"role": d["role"], "content": d["content"]} for d in hist_docs]
+        memories = rank_relevant_memories(raw_mems, text, limit=8)
 
         familiarity = compute_familiarity_label(user_msg_count)
         effective_user_name = user.first_name or ""
@@ -1972,32 +2004,37 @@ class OliviaHandlers:
         if not sent_voice:
             await send_human_reply(msg, reply_text, quote=is_group)
 
-        # Smart Visual Sticker Reply (only when situation genuinely matches a learned sticker)
-        sticker_file_id = await self.stickers.pick_smart_sticker(
-            text,
-            reply_text,
-            force_consider=force_sticker_consider,
-        )
-        if sticker_file_id:
-            try:
-                await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.CHOOSE_STICKER)
-                await asyncio.sleep(0.5)
-                await msg.reply_sticker(sticker=sticker_file_id)
-            except Exception as exc:
-                logger.debug("Smart sticker send skipped: %s", exc)
-
         self.anti_repeat.record(chat.id, reply_text)
         if is_group:
             self.reply_gate.record_bot_reply(chat.id, user.id)
 
-        await self.mongo.db.messages_buffer.insert_one({
-            "chat_id": chat.id,
-            "user_id": context.bot.id,
-            "sender_name": self.identity["name"],
-            "role": "assistant",
-            "content": reply_text,
-            "created_at": datetime.now(timezone.utc),
-        })
+        asyncio.create_task(
+            self.mongo.db.messages_buffer.insert_one({
+                "chat_id": chat.id,
+                "user_id": context.bot.id,
+                "sender_name": self.identity["name"],
+                "role": "assistant",
+                "content": reply_text,
+                "created_at": datetime.now(timezone.utc),
+            })
+        )
+
+        # Smart Visual Sticker Reply in background so handler completes immediately
+        async def _send_smart_sticker() -> None:
+            try:
+                sticker_file_id = await self.stickers.pick_smart_sticker(
+                    text,
+                    reply_text,
+                    force_consider=force_sticker_consider,
+                )
+                if sticker_file_id:
+                    await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.CHOOSE_STICKER)
+                    await asyncio.sleep(0.35)
+                    await msg.reply_sticker(sticker=sticker_file_id)
+            except Exception as exc:
+                logger.debug("Smart sticker send skipped: %s", exc)
+
+        asyncio.create_task(_send_smart_sticker())
 
     # ---------- Message, Photo, Video/GIF, Voice, Sticker Handlers ----------
 
@@ -2217,7 +2254,17 @@ class OliviaHandlers:
             await msg.reply_text(f"✅ `{slot}` banner photo live update ho gaya!")
             return
 
-        caption = (msg.caption or "User sent a photo. React naturally like a real friend to what you see!").strip()
+        # Dedupe multi-photo albums so Olivia gives 1 natural reaction per album instead of spamming
+        if msg.media_group_id:
+            mg_key = f"{msg.chat_id}:{msg.media_group_id}"
+            now_m = time.monotonic()
+            if mg_key in self._seen_media_groups and (now_m - self._seen_media_groups[mg_key]) < 60.0:
+                return
+            self._seen_media_groups[mg_key] = now_m
+            if len(self._seen_media_groups) > 200:
+                self._seen_media_groups = {k: v for k, v in self._seen_media_groups.items() if (now_m - v) < 60.0}
+
+        caption = (msg.caption or "User sent a photo. React naturally like a real friend to what you see according to the situation!").strip()
         try:
             photo_file = await msg.photo[-1].get_file()
             raw = await photo_file.download_as_bytearray()
@@ -2225,7 +2272,14 @@ class OliviaHandlers:
         except Exception as exc:
             logger.warning("Photo download failed: %s", exc)
             b64 = None
-        await self._respond_conversational(update, context, caption, media_base64=b64, media_mime="image/jpeg")
+        await self._respond_conversational(
+            update,
+            context,
+            caption,
+            media_base64=b64,
+            media_mime="image/jpeg",
+            force_reply=True,
+        )
 
     async def handle_video(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.message
@@ -2243,7 +2297,14 @@ class OliviaHandlers:
             await msg.reply_text(f"✅ `{slot}` banner ({mtype}) live update ho gaya!")
             return
 
-        caption = (msg.caption or "User sent a video/reel. Watch it carefully and react naturally like a real friend!").strip()
+        if msg.media_group_id:
+            mg_key = f"{msg.chat_id}:{msg.media_group_id}"
+            now_m = time.monotonic()
+            if mg_key in self._seen_media_groups and (now_m - self._seen_media_groups[mg_key]) < 60.0:
+                return
+            self._seen_media_groups[mg_key] = now_m
+
+        caption = (msg.caption or "User sent a video/reel. Watch it carefully and react naturally like a real friend according to the situation!").strip()
         b64: str | None = None
         mime = "video/mp4"
         try:
@@ -2261,7 +2322,14 @@ class OliviaHandlers:
                 caption += " (Note: large video, reacting from preview frame.)"
         except Exception as exc:
             logger.warning("Video download failed: %s", exc)
-        await self._respond_conversational(update, context, caption, media_base64=b64, media_mime=mime)
+        await self._respond_conversational(
+            update,
+            context,
+            caption,
+            media_base64=b64,
+            media_mime=mime,
+            force_reply=True,
+        )
 
     async def handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.message
