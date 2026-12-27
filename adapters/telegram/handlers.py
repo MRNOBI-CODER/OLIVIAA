@@ -391,7 +391,7 @@ class OliviaHandlers:
             f"✿ {title('my_profile')} — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n"
             f"👤 {stylize_ego('Name')}: {user.first_name or '-'}\n"
             f"🔗 {stylize_ego('Username')}: @{user.username if user.username else 'none'}\n"
-            f"🆔 {stylize_ego('User ID')}: `{user.id}`\n"
+            f"🆔 {stylize_ego('User ID')}: {user.id}\n"
             f"💑 {stylize_ego('Partner')}: {partner_str}\n"
             f"{bday_line}"
             f"❤️ {stylize_ego('Olivia Bond')}: {bond_styled}\n"
