@@ -4,37 +4,40 @@ import time
 from collections import deque
 
 NAME_PATTERN = re.compile(r"\b(olivia|oli|oliv)\b", re.IGNORECASE)
-GREETING_PATTERN = re.compile(r"^(hi+|hey+|hello+|oy+|oye|suno|hii+|namaste)\b", re.IGNORECASE)
-BORING_PATTERN = re.compile(r"^(ok+|okay|hmm+|hm+|k|gm|gn|good morning|good night|yes|no|haan|na|nice|lol|haha)$", re.IGNORECASE)
-INTERESTING_PATTERN = re.compile(
-    r"(\?|bhai|yaar|crush|love|breakup|exam|college|party|roast|drama|story|scene|cricket|ipl|movie|anime|song|batao|lagta hai|kya karu|kaisa|sach mein|wtf|bro|dost|ladki|ladka)",
+BORING_PATTERN = re.compile(
+    r"^(ok+|okay|hmm+|hm+|k|gm|gn|good morning|good night|yes|no|haan|na|nice|lol|haha|same|true|acha|accha|done|op|gg)$",
+    re.IGNORECASE,
+)
+DEEP_TOPIC_PATTERN = re.compile(
+    r"(crush|love|breakup|heartbreak|ex |cheat|miss you|akela|alone|depressed|sad|cry|ro raha|ro rahi|"
+    r"drama|fight|lafda|war|expose|scam|exam|result|college|career|job|life|advice|kya karu|"
+    r"sach mein|confess|secret|promise|trust|dost|dhoka|pyar|shaadi|family|mummy|papa|bgmi|khelte|movie|anime|cricket|ipl|party)",
     re.IGNORECASE,
 )
 
+# Rare, smart chime-in rates so Olivia feels natural like a real girl (NOT a spammy bot)
 FREQ_PROBS = {
-    "low": 0.15,
-    "normal": 0.35,
-    "active": 0.65,
+    "low": 0.03,
+    "normal": 0.07,
+    "active": 0.14,
 }
 
 
 def is_interesting_group_message(text: str) -> bool:
     cleaned = (text or "").strip()
-    if len(cleaned) < 8 or BORING_PATTERN.match(cleaned):
+    if len(cleaned) < 18 or BORING_PATTERN.match(cleaned):
         return False
-    if INTERESTING_PATTERN.search(cleaned):
-        return True
-    return len(cleaned.split()) >= 6
+    return bool(DEEP_TOPIC_PATTERN.search(cleaned))
 
 
 class GroupReplyGate:
     def __init__(
         self,
         bot_username: str = "",
-        join_probability: float = 0.35,
-        min_gap_seconds: int = 12,
-        max_msgs_per_10min: int = 18,
-        active_thread_seconds: int = 120,
+        join_probability: float = 0.07,
+        min_gap_seconds: int = 45,
+        max_msgs_per_10min: int = 6,
+        active_thread_seconds: int = 0,
     ) -> None:
         self.bot_username = bot_username.lstrip("@").lower()
         self.join_probability = join_probability
@@ -70,6 +73,7 @@ class GroupReplyGate:
         user_id: int,
         text: str,
         is_reply_to_bot: bool = False,
+        is_reply_to_other: bool = False,
         rng: random.Random | None = None,
         frequency_override: str | None = None,
     ) -> tuple[bool, str]:
@@ -81,11 +85,6 @@ class GroupReplyGate:
         is_mention = bool(self.bot_username and f"@{self.bot_username}" in lower)
         is_name_call = bool(NAME_PATTERN.search(cleaned))
 
-        last_thread = self._last_thread_user.get(chat_id)
-        is_active_thread = bool(
-            last_thread and last_thread[0] == user_id and (now - last_thread[1]) <= self.active_thread_seconds
-        )
-
         # Priority 1: Always respond when directly addressed
         if is_reply_to_bot:
             return True, "reply_to_bot"
@@ -93,25 +92,27 @@ class GroupReplyGate:
             return True, "mention"
         if is_name_call:
             return True, "name_call"
-        if is_active_thread and len(cleaned) >= 2:
-            return True, "active_thread"
 
-        # Priority 2: Smart Group Observer — join interesting conversations naturally
+        # Never butt into a reply explicitly meant for another human
+        if is_reply_to_other:
+            return False, "reply_to_other_user"
+
+        if self.active_thread_seconds > 0:
+            last_thread = self._last_thread_user.get(chat_id)
+            if last_thread and last_thread[0] == user_id and (now - last_thread[1]) <= self.active_thread_seconds and len(cleaned) >= 2:
+                return True, "active_thread"
+
+        # Priority 2: Smart Silent Observer — only rarely jump into genuinely deep/spicy group topics
         last_ts = self._last_reply_ts.get(chat_id, 0.0)
         if now - last_ts < self.min_gap_seconds:
             return False, "cooldown"
         if len(self._recent_replies.get(chat_id, ())) >= self.max_msgs_per_10min:
             return False, "burst_cap"
-        if BORING_PATTERN.match(cleaned):
-            return False, "boring_skip"
-        if len(cleaned) < 4 and not GREETING_PATTERN.search(cleaned):
-            return False, "too_short"
+        if not is_interesting_group_message(cleaned):
+            return False, "observer_silent"
 
         prob = FREQ_PROBS.get(frequency_override or "", self.join_probability)
-        if is_interesting_group_message(cleaned):
-            prob = min(0.85, prob + 0.25)
-
         roll = (rng or random).random()
         if roll < prob:
-            return True, "contextual_join"
+            return True, "deep_topic_join"
         return False, "skipped_natural"
