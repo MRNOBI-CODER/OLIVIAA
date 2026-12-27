@@ -16,6 +16,7 @@ SLOP_PATTERNS = [
 
 MD_BOLD_RE = re.compile(r"\*\*([^\*\n]+)\*\*")
 MD_UNDER_RE = re.compile(r"__([^_\n]+)__")
+ROLEPLAY_ACTION_RE = re.compile(r"\*(?![*\s])([^\*\n]{1,60}?)(?<!\s)\*")
 BULLET_PREFIX_RE = re.compile(r"(?m)^\s*[-*•]\s+")
 
 
@@ -26,6 +27,8 @@ def strip_ai_slop(text: str) -> str:
     # Remove accidental markdown formatting so Olivia types like a real girl on Telegram
     cleaned = MD_BOLD_RE.sub(r"\1", cleaned)
     cleaned = MD_UNDER_RE.sub(r"\1", cleaned)
+    # Strip stage directions / roleplay actions like *laughs*, *smiles softly*, *The image shows...*
+    cleaned = ROLEPLAY_ACTION_RE.sub("", cleaned)
     cleaned = BULLET_PREFIX_RE.sub("", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
