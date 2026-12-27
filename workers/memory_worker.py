@@ -23,8 +23,21 @@ Return ONLY valid JSON:
   "birthday_day": null,
   "birthday_month": null
 }
-Give importance 0.9+ to core identity facts (name, birthday, city, college, partner/family). Ignore pure filler like ok/hmm/gm. Never invent facts."""
+Give importance 0.9+ to core identity facts (name, birthday, city, college, partner/family). CRITICAL: ONLY save a user name if the user explicitly says "mera naam X hai" / "my name is X" / "call me X". NEVER treat random short replies, commands, slang, or filler words (acha, nikal, marja, soja, chup, pagal, sohaa, suhuu, ok, hmm, bata, hi) as a name, and NEVER confuse Olivia's own friends (Inayat, Ruchika, Surya, Raj, Aliza) with the user. Never invent facts."""
 
+
+
+_POISONED_NAME_RE = re.compile(
+    r"\b(name|naam|nickname)\b.{0,22}\b(ach+a|nikal|marja|soj+a|chup|pagal|soha+|suhu+|bata|ok|okay|haan|hmm|raj|inayat|ruchika|surya|aliza)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_poisoned_memory(content: str) -> bool:
+    low = (content or "").strip().lower()
+    if len(low) < 4:
+        return True
+    return bool(_POISONED_NAME_RE.search(low))
 
 def _parse_json_safe(raw: str) -> dict:
     cleaned = (raw or "").strip()
@@ -41,7 +54,7 @@ async def run_memory_extraction(
     chat_id: int,
     is_group: bool,
     messages: list[str],
-    min_messages: int = 2,
+    min_messages: int = 4,
 ) -> int:
     meaningful = [m for m in messages if is_meaningful_message(m)]
     if len(meaningful) < min_messages:
@@ -66,7 +79,7 @@ async def run_memory_extraction(
 
     for item in data.get("memories", [])[:4]:
         content = str(item.get("content", "")).strip()
-        if not content:
+        if not content or _is_poisoned_memory(content):
             continue
         category = str(item.get("category", "event")).strip().lower()
         importance = max(0.1, min(1.0, float(item.get("importance", 0.6))))
