@@ -5,7 +5,7 @@ from telegram import Message
 from telegram.constants import ChatAction
 from telegram.error import RetryAfter
 
-from core.humanizer import chunk_reply, compute_typing_delay
+from core.humanizer import chunk_reply
 
 logger = logging.getLogger(__name__)
 
@@ -13,12 +13,14 @@ logger = logging.getLogger(__name__)
 async def send_human_reply(message: Message, text: str, quote: bool = False) -> None:
     chunks = chunk_reply(text)
     for idx, chunk in enumerate(chunks):
-        delay = compute_typing_delay(chunk)
-        try:
-            await message.chat.send_action(ChatAction.TYPING)
-        except Exception:
-            pass
-        await asyncio.sleep(delay)
+        # First bubble sends immediately (typing was already triggered before AI call);
+        # subsequent bubbles get a quick natural texting pause.
+        if idx > 0:
+            try:
+                await message.chat.send_action(ChatAction.TYPING)
+            except Exception:
+                pass
+            await asyncio.sleep(0.22)
 
         for attempt in range(2):
             try:
