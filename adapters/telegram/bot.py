@@ -226,6 +226,8 @@ def main() -> None:
     app.add_handler(CommandHandler("top", handlers.cmd_leaderboard))
     app.add_handler(CommandHandler("wanted", extra.cmd_wanted))
     app.add_handler(CommandHandler("balance", extra.cmd_balance))
+    app.add_handler(CommandHandler("bal", extra.cmd_balance))
+    app.add_handler(CommandHandler("wallet", extra.cmd_balance))
     app.add_handler(CommandHandler("deposit", extra.cmd_deposit))
     app.add_handler(CommandHandler("withdraw", extra.cmd_withdraw))
     app.add_handler(CommandHandler("give", extra.cmd_give))
