@@ -1,3 +1,5 @@
+import asyncio
+import base64
 import logging
 import time
 from dataclasses import dataclass
@@ -113,7 +115,10 @@ def _merge_gemini_contents(
 
     current_parts: list[dict[str, Any]] = []
     if media_base64:
-        current_parts.append({"inline_data": {"mime_type": media_mime, "data": media_base64}})
+        if media_base64.startswith("file_uri::"):
+            current_parts.append({"file_data": {"mime_type": media_mime, "file_uri": media_base64[10:]}})
+        else:
+            current_parts.append({"inline_data": {"mime_type": media_mime, "data": media_base64}})
     current_parts.append({"text": f"<user_message>{user_message}</user_message>"})
 
     if contents and contents[-1]["role"] == "user" and not media_base64:
@@ -354,6 +359,40 @@ class AIRouter:
 
         return results
 
+    async def _upload_gemini_file(self, api_key: str, raw_bytes: bytes, mime_type: str) -> str:
+        """Upload 14-20MB video/audio to Gemini Files API and wait briefly until ACTIVE."""
+        client = self._get_client()
+        up_url = f"https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=media&key={api_key}"
+        resp = await client.post(
+            up_url,
+            content=raw_bytes,
+            headers={"Content-Type": mime_type or "video/mp4"},
+            timeout=60.0,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Gemini File upload failed ({resp.status_code}): {resp.text[:180]}")
+        info = resp.json().get("file") or resp.json()
+        name = info.get("name", "")
+        uri = info.get("uri", "")
+        state = info.get("state", "ACTIVE")
+        for _ in range(12):
+            if state == "ACTIVE" or not name:
+                break
+            if state == "FAILED":
+                raise RuntimeError("Gemini File processing failed")
+            await asyncio.sleep(1.0)
+            poll = await client.get(
+                f"https://generativelanguage.googleapis.com/v1beta/{name}?key={api_key}",
+                timeout=15.0,
+            )
+            if poll.status_code == 200:
+                pinfo = poll.json()
+                state = pinfo.get("state", state)
+                uri = pinfo.get("uri", uri)
+        if not uri:
+            raise RuntimeError("Gemini File upload returned no URI")
+        return uri
+
     async def _call_gemini(
         self,
         api_key: str,
@@ -368,10 +407,16 @@ class AIRouter:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent?key={api_key}"
         )
+        effective_media = media_base64
+        # If raw media > ~14 MB (base64 > 19M chars), upload via Gemini Files API so 14-20MB videos work!
+        if media_base64 and len(media_base64) > 19_000_000 and not media_base64.startswith("file_uri::"):
+            file_uri = await self._upload_gemini_file(api_key, base64.b64decode(media_base64), media_mime)
+            effective_media = f"file_uri::{file_uri}"
+
         contents = _merge_gemini_contents(
             history=history,
             user_message=user_message,
-            media_base64=media_base64,
+            media_base64=effective_media,
             media_mime=media_mime,
         )
         gen_config: dict[str, Any] = {"temperature": 0.78, "topP": 0.9, "maxOutputTokens": 1024}
