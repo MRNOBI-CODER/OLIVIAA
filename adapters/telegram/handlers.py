@@ -83,7 +83,7 @@ logger = logging.getLogger(__name__)
 LANG_CYCLE = ["hinglish", "hindi", "english"]
 STYLE_CYCLE = ["natural", "short", "playful", "flirty", "roast"]
 FREQ_CYCLE = ["low", "normal", "active"]
-MAX_INLINE_VIDEO_BYTES = 14 * 1024 * 1024  # 14 MB safe inline limit for Gemini
+MAX_INLINE_VIDEO_BYTES = 19 * 1024 * 1024 + 512 * 1024  # 19.5 MB (Telegram Bot API 20 MB cap; >14MB auto-uses Gemini Files API)
 
 REACTION_BY_MOOD = {
     "playful": "😂",
@@ -1774,7 +1774,7 @@ class OliviaHandlers:
             grp_doc = None
 
         # Fire-and-forget incoming message log so DB writes never add latency to replies
-        asyncio.create_task(
+        asyncio.ensure_future(
             self.mongo.db.messages_buffer.insert_one({
                 "chat_id": chat.id,
                 "user_id": user.id,
@@ -1787,7 +1787,7 @@ class OliviaHandlers:
 
         # Next-day follow-up capture (non-blocking)
         if has_followup_cue(text):
-            asyncio.create_task(
+            asyncio.ensure_future(
                 self.mongo.db.user_followups.update_one(
                     {"user_id": user.id, "asked": False},
                     {"$set": {"topic": text[:160], "created_at": now, "asked": False}},
@@ -1863,7 +1863,7 @@ class OliviaHandlers:
 
         shifted = infer_mood_shift(text, now=now)
         if shifted:
-            asyncio.create_task(
+            asyncio.ensure_future(
                 self.mongo.db.mood_states.update_one(
                     {"chat_id": chat.id},
                     {"$set": {**shifted, "chat_id": chat.id}},
@@ -2008,7 +2008,7 @@ class OliviaHandlers:
         if is_group:
             self.reply_gate.record_bot_reply(chat.id, user.id)
 
-        asyncio.create_task(
+        asyncio.ensure_future(
             self.mongo.db.messages_buffer.insert_one({
                 "chat_id": chat.id,
                 "user_id": context.bot.id,
@@ -2304,7 +2304,7 @@ class OliviaHandlers:
                 return
             self._seen_media_groups[mg_key] = now_m
 
-        caption = (msg.caption or "User sent a video/reel. Watch it carefully and react naturally like a real friend according to the situation!").strip()
+        caption = (msg.caption or "User sent a video/reel. Watch the visuals AND listen carefully to the audio, dialogue, voice, or music, then react naturally like a real friend according to the situation!").strip()
         b64: str | None = None
         mime = "video/mp4"
         try:
