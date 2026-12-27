@@ -471,11 +471,14 @@ class GameService:
             if now - _utc(last_rob) < timedelta(minutes=cooldown_minutes):
                 return False, f"Cooldown active! {cooldown_minutes} min wait kar.", None
 
-        target_wallet = int(target.get("wallet_cents", 0))
-        if target_wallet <= 0:
-            return False, "Target ke Wallet mein $0 hai (Bank hamesha 100% safe rehta hai!).", None
+        if requested_cents is None or requested_cents < 15_000:
+            return False, "⚠️ Minimum rob amount is $150.00 (no max limit).", None
 
-        steal_raw = target_wallet if requested_cents is None else min(target_wallet, max(1, requested_cents))
+        target_wallet = int(target.get("wallet_cents", 0))
+        if target_wallet < 15_000:
+            return False, "Target's wallet has less than $150.00 (Bank funds are always 100% safe!).", None
+
+        steal_raw = min(target_wallet, requested_cents)
         tax = calc_rob_tax_cents(steal_raw, ROB_TAX_BPS)
         net_gain = max(0, steal_raw - tax)
 
