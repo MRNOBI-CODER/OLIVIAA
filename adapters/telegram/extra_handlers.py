@@ -282,10 +282,32 @@ class ExtraHandlers:
     async def cmd_balance(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        acc = await self.game.get_or_create_account(update.effective_user.id, update.effective_user.first_name or "")
-        bank_note = fmt_cents(acc["bank_cents"]) if acc.get("bank_opened") else "Not Opened (/bank se FREE khol)"
-        await update.message.reply_text(
-            f"💰 Wallet: {fmt_cents(acc['wallet_cents'])}\n🏦 Bank: {bank_note}"
+        msg = update.message
+        target_user = None
+        target_id = update.effective_user.id
+        target_name = update.effective_user.first_name or "User"
+
+        if msg.reply_to_message and msg.reply_to_message.from_user and not msg.reply_to_message.from_user.is_bot:
+            target_user = msg.reply_to_message.from_user
+            target_id = target_user.id
+            target_name = target_user.first_name or f"User {target_id}"
+        elif context.args and context.args[0].isdigit():
+            target_id = int(context.args[0])
+            target_name = f"User {target_id}"
+
+        acc = await self.game.get_or_create_account(target_id, target_name)
+        display_name = acc.get("name") or target_name
+        wallet_str = fmt_cents(acc.get("wallet_cents", 0))
+        bank_str = fmt_cents(acc.get("bank_cents", 0)) if acc.get("bank_opened") else "Not Opened (Use /bank)"
+        net_str = fmt_cents(acc.get("wallet_cents", 0) + acc.get("bank_cents", 0))
+        status_str = "☠️ Dead (Use /revive)" if acc.get("is_dead") else "✅ Alive"
+        await msg.reply_text(
+            f"💳 𝐁ᴀʟᴀɴᴄᴇ — {display_name}\n\n"
+            f"💰 𝐖ᴀʟʟᴇᴛ: {wallet_str}\n"
+            f"🏦 𝐁ᴀɴᴋ: {bank_str}\n"
+            f"💎 𝐍ᴇᴛ 𝐖ᴏʀᴛʜ: {net_str}\n"
+            f"🔫 𝐊ɪʟʟꜱ: {acc.get('kills', 0)} | 💸 𝐑ᴏʙꜱ: {acc.get('robs', 0)}\n"
+            f"🛡 𝐒ᴛᴀᴛᴜꜱ: {status_str}"
         )
 
     async def cmd_deposit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -361,21 +383,24 @@ class ExtraHandlers:
         target = _target_id_from_update(update, context)
         if not target:
             await update.message.reply_text(
-                "Kisi message pe reply karke `/rob` (poora wallet) ya `/rob <amount>` use kar! "
-                "(Ya `/rob <user_id> [amount]` — 9.8% tax, sirf Shield pe fail hoga!)"
+                "💸 𝐑ᴏʙ 𝐔ꜱᴀɢᴇ\n\nReply to a user with `/rob <amount>` (or `/rob <user_id> <amount>`).\n"
+                "Minimum: $150.00 | Max: No Limit | Tax: 9.8%"
             )
             return
         requested_cents: int | None = None
         if update.message.reply_to_message and context.args:
             requested_cents = _parse_cents_arg(context.args[0])
-            if requested_cents is None:
-                await update.message.reply_text("Valid positive amount daal, ya bina amount ke `/rob` likh.")
-                return
         elif not update.message.reply_to_message and len(context.args) >= 2:
             requested_cents = _parse_cents_arg(context.args[1])
-            if requested_cents is None:
-                await update.message.reply_text("Valid positive amount daal.")
-                return
+
+        if requested_cents is None:
+            await update.message.reply_text(
+                "⚠️ Please enter an amount! Example: `/rob 150` (Minimum: $150.00, no max limit)."
+            )
+            return
+        if requested_cents < 15_000:
+            await update.message.reply_text("⚠️ Minimum rob amount is **$150.00** (no max limit).")
+            return
 
         _, msg, wanted_event = await self.game.rob_user(
             update.effective_user.id,
@@ -392,12 +417,12 @@ class ExtraHandlers:
             return
         target = _target_id_from_update(update, context)
         if not target:
-            await update.message.reply_text("Kisi message pe reply karke `/kill` ya `/kill <user_id>` use kar (NO cooldown!).")
+            await update.message.reply_text("Reply to a user with `/kill` or use `/kill <user_id>` (zero cooldown!).")
             return
         ok, msg, wanted_event = await self.game.kill_user(
             update.effective_user.id,
             target,
-            attacker_name=update.effective_user.first_name or "",
+            killer_name=update.effective_user.first_name or "",
         )
         is_private = update.effective_chat.type == "private" if update.effective_chat else False
         await update.message.reply_text(msg, **(effect_kwargs(EFFECT_FIRE, is_private) if ok else {}))
