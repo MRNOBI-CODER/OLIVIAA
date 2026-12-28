@@ -288,6 +288,8 @@ def main() -> None:
     app.add_handler(CommandHandler("gbroadcast", extra.cmd_gbroadcast))
     app.add_handler(CommandHandler("addadmin", extra.cmd_addadmin))
     app.add_handler(CommandHandler("deladmin", extra.cmd_deladmin))
+    app.add_handler(CommandHandler("tag", extra.cmd_tag))
+    app.add_handler(CommandHandler("tagall", extra.cmd_tagall))
 
     # OLIVIA Arcade signature games
     app.add_handler(CommandHandler("games", arcade.cmd_games))
@@ -295,8 +297,11 @@ def main() -> None:
     app.add_handler(CommandHandler("battle", arcade.cmd_battle))
     app.add_handler(CommandHandler("kbc", arcade.cmd_kbc))
     app.add_handler(CommandHandler("wordseek", arcade.cmd_wordseek))
+    app.add_handler(CommandHandler("workseek", arcade.cmd_wordseek))
     app.add_handler(CommandHandler("ws", arcade.cmd_wordseek))
     app.add_handler(CommandHandler("redlight", arcade.cmd_redlight))
+    app.add_handler(CommandHandler("uno", arcade.cmd_uno))
+    app.add_handler(CommandHandler("ludo", arcade.cmd_ludo))
     # Callbacks, group welcome & full multimodal handlers
     app.add_handler(CallbackQueryHandler(arcade.handle_callback, pattern=r"^arc:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_callback))
