@@ -160,6 +160,7 @@ class OliviaHandlers:
         self.settings = settings
         self.game = GameService(mongo.db)
         self.heist = HeistManager()
+        self._heist_tasks: dict[int, asyncio.Task] = {}
         self.tg_logger = None
         self.stickers = StickerBrain(mongo.db, router)
         self.maintenance = False
@@ -177,11 +178,37 @@ class OliviaHandlers:
         self._pending_mod_action: dict[tuple[int, int], dict] = {}
         self._global_chat_cache: tuple[bool, float] = (True, 0.0)
         self._seen_media_groups: dict[str, float] = {}
+        self._gc_spam_times: dict[tuple[int, int], list[float]] = {}
+        self._gc_spam_cooldown: dict[tuple[int, int], float] = {}
 
     def _sync_logger_media(self, slot: str, file_id: str = "", media_type: str = "photo") -> None:
         tg_log = getattr(self, "tg_logger", None)
         if slot == "logger_media" and tg_log is not None:
             tg_log.set_media(file_id, media_type)
+
+    def _check_gc_spam(self, chat_id: int, user_id: int, text: str) -> bool:
+        """Detect rapid message flooding or repeated-char spam in a group chat (with 45s cooldown)."""
+        now_m = time.monotonic()
+        key = (chat_id, user_id)
+        if len(self._gc_spam_times) > 400:
+            self._gc_spam_times = {
+                k: [t for t in v if (now_m - t) <= 12.0]
+                for k, v in self._gc_spam_times.items()
+                if v and (now_m - v[-1]) <= 12.0
+            }
+        times = [t for t in self._gc_spam_times.get(key, []) if (now_m - t) <= 10.0]
+        times.append(now_m)
+        self._gc_spam_times[key] = times
+
+        stripped = (text or "").strip()
+        char_flood = len(stripped) >= 80 and len(set(stripped.lower().replace(" ", ""))) <= 4
+        if len(times) >= 4 or char_flood:
+            last_cd = self._gc_spam_cooldown.get(key, 0.0)
+            if (now_m - last_cd) >= 45.0:
+                self._gc_spam_cooldown[key] = now_m
+                self._gc_spam_times[key] = []
+                return True
+        return False
 
     def _is_owner(self, user_id: int) -> bool:
         return user_id in self.settings.owner_id_set
@@ -993,24 +1020,60 @@ class OliviaHandlers:
             {"user_id": uid},
             {"$inc": {"wallet_cents": -HEIST_ENTRY_CENTS}},
         )
-        sent = await msg.reply_text(
+        lobby_text = (
             "🏦 <b>𝐓ᴇᴀᴍ 𝐕ᴀᴜʟᴛ 𝐇ᴇɪsᴛ — 𝐑ᴇᴄʀᴜɪᴛɪɴɢ!</b>\n\n"
             f"Leader: {mention_html(uid, name)}\n"
             f"Entry Fee: <b>{fmt_cents(HEIST_ENTRY_CENTS)}</b> (Wallet)\n"
             f"Crew: <b>1/{HEIST_MAX_PLAYERS}</b> (Min 2 players required)\n"
             f"Time Left: <b>{HEIST_LOBBY_SECONDS}s</b>\n\n"
-            "Tap below to join the crew and split the vault loot!",
-            parse_mode=ParseMode.HTML,
-            reply_markup=heist_join_kb(chat.id),
+            "Tap below to join the crew and split the vault loot!"
         )
-        heist.message_id = sent.message_id
-        asyncio.create_task(self._resolve_heist_later(context, chat.id))
+        sent = await self._send_heist_message(msg, lobby_text, reply_markup=heist_join_kb(chat.id, can_launch=False))
+        if sent:
+            heist.message_id = sent.message_id
+        # Keep a strong reference so Python GC never drops the timer task mid-sleep!
+        old_task = self._heist_tasks.pop(chat.id, None)
+        if old_task and not old_task.done():
+            old_task.cancel()
+        task = asyncio.create_task(self._resolve_heist_later(context, chat.id, heist.message_id))
+        self._heist_tasks[chat.id] = task
+        task.add_done_callback(lambda t, cid=chat.id: self._heist_tasks.pop(cid, None) if self._heist_tasks.get(cid) is t else None)
 
-    async def _resolve_heist_later(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
-        await asyncio.sleep(HEIST_LOBBY_SECONDS)
+    async def _send_heist_message(self, target_or_bot, html_text: str, reply_markup=None, chat_id: int | None = None):
+        """Send Heist lobby or result with Owner-configured `heist_media` pic if set, else clean HTML text."""
+        media = await self.mongo.get_media_slot("heist_media")
+        fid = (media or {}).get("file_id") or ""
+        mtype = (media or {}).get("media_type") or "photo"
+        if fid:
+            try:
+                if chat_id is not None:
+                    if mtype == "animation":
+                        return await target_or_bot.send_animation(chat_id=chat_id, animation=fid, caption=html_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+                    if mtype == "video":
+                        return await target_or_bot.send_video(chat_id=chat_id, video=fid, caption=html_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+                    return await target_or_bot.send_photo(chat_id=chat_id, photo=fid, caption=html_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+                else:
+                    if mtype == "animation":
+                        return await target_or_bot.reply_animation(animation=fid, caption=html_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+                    if mtype == "video":
+                        return await target_or_bot.reply_video(video=fid, caption=html_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+                    return await target_or_bot.reply_photo(photo=fid, caption=html_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+            except Exception as exc:
+                logger.warning("Heist media send failed (%s), falling back to text.", exc)
+        if chat_id is not None:
+            return await target_or_bot.send_message(chat_id=chat_id, text=html_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+        return await target_or_bot.reply_text(html_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+
+    async def _finish_heist_now(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int, lobby_msg_id: int | None = None) -> None:
         res = self.heist.finalize_heist(chat_id)
         if not res:
             return
+        # Remove Join buttons from the old lobby message cleanly
+        if lobby_msg_id:
+            try:
+                await context.bot.edit_message_reply_markup(chat_id=chat_id, message_id=lobby_msg_id, reply_markup=None)
+            except Exception:
+                pass
         players: dict[int, str] = res["players"]
         tags = ", ".join(mention_html(pid, pname) for pid, pname in players.items())
         status = res["status"]
@@ -1047,11 +1110,20 @@ class OliviaHandlers:
                 f"The vault alarm triggered — everyone lost their {fmt_cents(res['lost_cents'])} entry fee. Better luck next time!"
             )
         try:
-            await context.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML)
+            await self._send_heist_message(context.bot, text, chat_id=chat_id)
             if self.tg_logger:
-                asyncio.create_task(self.tg_logger.log_heist(context.bot, chat_id, status, f"Crew: {len(players)} player(s)"))
+                asyncio.ensure_future(self.tg_logger.log_heist(context.bot, chat_id, status, f"Crew: {len(players)} player(s)"))
         except Exception as exc:
             logger.warning("Failed to send heist result in chat=%s: %s", chat_id, exc)
+
+    async def _resolve_heist_later(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int, lobby_msg_id: int | None = None) -> None:
+        try:
+            await asyncio.sleep(HEIST_LOBBY_SECONDS)
+            await self._finish_heist_now(context, chat_id, lobby_msg_id=lobby_msg_id)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning("Heist timer error in chat=%s: %s", chat_id, exc)
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not update.effective_chat:
@@ -1259,17 +1331,38 @@ class OliviaHandlers:
             )
             await query.answer(f"Joined heist crew! ({fmt_cents(HEIST_ENTRY_CENTS)} deducted)", show_alert=False)
             tags = ", ".join(mention_html(pid, pname) for pid, pname in heist.players.items())
-            try:
-                await query.edit_message_text(
-                    "🏦 <b>𝐓ᴇᴀᴍ 𝐕ᴀᴜʟᴛ 𝐇ᴇɪsᴛ — 𝐑ᴇᴄʀᴜɪᴛɪɴɢ!</b>\n\n"
-                    f"Crew ({len(heist.players)}/{HEIST_MAX_PLAYERS}): {tags}\n"
-                    f"Entry Fee: <b>{fmt_cents(HEIST_ENTRY_CENTS)}</b> (Wallet)\n\n"
-                    "Tap below to join before the timer runs out!",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=heist_join_kb(target_chat_id),
-                )
-            except Exception:
-                pass
+            crew_len = len(heist.players)
+            await _safe_edit(
+                query,
+                "🏦 <b>𝐓ᴇᴀᴍ 𝐕ᴀᴜʟᴛ 𝐇ᴇɪsᴛ — 𝐑ᴇᴄʀᴜɪᴛɪɴɢ!</b>\n\n"
+                f"Crew ({crew_len}/{HEIST_MAX_PLAYERS}): {tags}\n"
+                f"Entry Fee: <b>{fmt_cents(HEIST_ENTRY_CENTS)}</b> (Wallet)\n\n"
+                + ("🚀 Crew is FULL! Launching heist now..." if crew_len >= HEIST_MAX_PLAYERS else "Tap below to join — or Leader can tap Start Now!"),
+                reply_markup=None if crew_len >= HEIST_MAX_PLAYERS else heist_join_kb(target_chat_id, can_launch=(crew_len >= 2)),
+                parse_mode=ParseMode.HTML,
+            )
+            if crew_len >= HEIST_MAX_PLAYERS:
+                t_old = self._heist_tasks.pop(target_chat_id, None)
+                if t_old and not t_old.done():
+                    t_old.cancel()
+                await self._finish_heist_now(context, target_chat_id, lobby_msg_id=heist.message_id)
+        elif act == "heist_go":
+            target_chat_id = int(arg) if arg.lstrip("-").isdigit() else chat_id
+            heist = self.heist.get_active(target_chat_id)
+            if not heist:
+                await query.answer("This heist lobby has already ended.", show_alert=True)
+                return
+            if uid != heist.creator_id and not self._is_owner(uid):
+                await query.answer("Only the Heist Leader can launch early!", show_alert=True)
+                return
+            if len(heist.players) < 2:
+                await query.answer("Need at least 2 players to launch the heist!", show_alert=True)
+                return
+            await query.answer("🚀 Launching the vault heist!", show_alert=False)
+            t_old = self._heist_tasks.pop(target_chat_id, None)
+            if t_old and not t_old.done():
+                t_old.cancel()
+            await self._finish_heist_now(context, target_chat_id, lobby_msg_id=heist.message_id)
         elif act in ("game", "game_prof"):
             await _safe_edit(query, await self._game_prof_text(query.from_user), reply_markup=game_center_kb(uid))
         elif act == "g_daily":
@@ -2011,7 +2104,16 @@ class OliviaHandlers:
             and msg.reply_to_message.from_user.id != context.bot.id
         )
 
-        if is_group and not force_search and not force_reply:
+        is_gc_spam = is_group and self._check_gc_spam(chat.id, user.id, text)
+        if is_gc_spam:
+            # Let Olivia naturally roast/react to the spammer like a real girl in a group chat
+            text = (
+                f"{text}\n"
+                "[Context: This person is spamming rapid/flood messages in the group chat right now. "
+                "React super naturally in casual Hinglish like a real Indian girl teasing or telling them to chill "
+                "(1 short funny/sarcastic line, maybe 😭😂 or 🌚 if it fits). Never sound like a mod bot or give a formal warning.]"
+            )
+        elif is_group and not force_search and not force_reply:
             should, reason = self.reply_gate.should_reply(
                 chat_id=chat.id,
                 user_id=user.id,
