@@ -268,6 +268,9 @@ def confirm_kb(user_id: int, yes_action: str, back_action: str, arg: str = "") -
 def game_center_kb(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
+            _btn("🕹️ 𝐀ʀᴄᴀᴅᴇ 𝐆ᴀᴍᴇs (/games)", callback_data="arc:hub", style="primary"),
+        ],
+        [
             _btn("🎁 𝐃ᴀɪʟʏ 𝐁ᴏɴᴜs", callback_data=make_cb(user_id, "g_daily"), style="success"),
             _btn("💼 𝐖ᴏʀᴋ", callback_data=make_cb(user_id, "g_work"), style="success"),
         ],
