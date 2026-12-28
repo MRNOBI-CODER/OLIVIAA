@@ -58,15 +58,17 @@ WORK_SCENARIOS = [
 ]
 
 FUNNY_BANK_TERMS = (
-    "🏦 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪 𝐁ᴀɴᴋ — 𝐀ᴄᴄᴏᴜɴᴛ 𝐎ᴘᴇɴɪɴɢ 𝐅ᴏʀᴍ\n\n"
-    "📜 𝐓ᴇʀᴍs & 𝐂ᴏɴᴅɪᴛɪᴏɴs (Dhyan Se Padh Le 🤣):\n"
-    "1. Account opening is 100% FREE — zero hidden fees.\n"
-    "2. Funds stored in the Bank are 100% SAFE from robberies, even without a Shield.\n"
-    "3. Cash kept in your Wallet can be robbed unless protected by a Shield.\n"
-    "4. Bank Vault storage up to $5,000 is FREE. Balances above $5,000 incur a $199/month VIP vault fee.\n"
-    "5. All transactions are final once confirmed. 🏦\n\n"
-    "✍️ 𝒮𝒾𝑔𝓃𝑒𝒹 & 𝒜𝓅𝓅𝓇𝑜𝓋𝑒𝒹 𝒷𝓎:\n"
-    "𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪 | @EGOxCORE"
+    "🏦 <b>𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪 𝐁ᴀɴᴋ — 𝐀ᴄᴄᴏᴜɴᴛ 𝐎ᴘᴇɴɪɴɢ</b>\n"
+    "━━━━━━━━━━━━━━━━━━━━━━\n"
+    "📜 <b>𝐓ᴇʀᴍs &amp; 𝐂ᴏɴᴅɪᴛɪᴏɴs:</b>\n"
+    "• <b>100% Free Opening</b> — Zero hidden charges.\n"
+    "• <b>Vault Protection</b> — Bank funds are 100% safe from robberies, even without a Shield.\n"
+    "• <b>Wallet Risk</b> — Cash kept in your Wallet can be robbed unless protected.\n"
+    "• <b>Storage Limit</b> — Up to <b>$5,000</b> is FREE ($199/mo VIP vault fee above $5,000).\n"
+    "• <b>Finality</b> — All deposits &amp; transfers are final once confirmed.\n"
+    "━━━━━━━━━━━━━━━━━━━━━━\n"
+    "✍️ <i>Signed &amp; Approved by:</i>\n"
+    "𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪  |  <a href=\"https://t.me/EGOxCORE\">👑 𝐅ᴏᴜɴᴅᴇʀ</a>"
 )
 
 
