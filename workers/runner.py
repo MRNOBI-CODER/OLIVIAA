@@ -1,6 +1,7 @@
 """Periodic background loop wiring 12:01 AM IST birthday wishes, occasion wishes, 24h bounty auto-refunds, Group Visual Auto-Quiz, trend-aware nudges, memory extraction, and proactive DMs."""
 
 import asyncio
+import io
 import logging
 import random
 from datetime import datetime, timedelta, timezone
@@ -12,7 +13,7 @@ from core.ai_router import AIRouter
 from core.humanizer import strip_ai_slop
 from core.reality_engine import build_live_reality_context, get_india_live_trends, get_today_occasion, now_ist
 from db.mongo import MongoManager
-from modules.game.anime_quiz import QUIZ_REWARD_CENTS, fetch_quiz_image_url, pick_random_question
+from modules.game.anime_quiz import QUIZ_REWARD_CENTS, fetch_quiz_image_bytes, fetch_quiz_image_url, pick_random_question
 from modules.game.service import GameService
 from workers.memory_worker import run_memory_extraction
 from workers.scheduler import find_proactive_candidates, find_silent_groups
@@ -133,8 +134,8 @@ async def _process_expired_bounties(bot, game: GameService) -> None:
                 chat_id=r["creator_id"],
                 text=(
                     f"🎯 𝐁ᴏᴜɴᴛʏ 𝐄xᴘɪʀᴇᴅ & 𝐑ᴇғᴜɴᴅᴇᴅ!\n\n"
-                    f"User `{r['target_id']}` par lagi {fmt_cents(r['amount_cents'])} ki bounty 24 ghante mein koi claim nahi kar paya.\n"
-                    f"Poora {fmt_cents(r['amount_cents'])} wapas tere Wallet mein refund ho gaya hai! 💰"
+                    f"Your {fmt_cents(r['amount_cents'])} bounty on user `{r['target_id']}` was not claimed within 24 hours.\n"
+                    f"The full {fmt_cents(r['amount_cents'])} has been refunded to your Wallet! 💰"
                 ),
             )
         except Exception:
@@ -157,17 +158,22 @@ async def _drop_group_auto_quizzes(bot, mongo: MongoManager) -> None:
         return
 
     q = pick_random_question(groups[0]['chat_id'])
-    img_url = await fetch_quiz_image_url(q)
+    img_bytes = await fetch_quiz_image_bytes(q)
+    img_url = "" if img_bytes else await fetch_quiz_image_url(q)
     caption = (
         f"🎌 𝐀ᴜᴛᴏ 𝐀ɴɪᴍᴇ 𝐐ᴜɪᴢ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n"
         f"📺 {q.anime}\n"
         f"❓ {q.question}\n\n"
-        f"💰 First Sahi Jawab Reward: {fmt_cents(QUIZ_REWARD_CENTS)}!"
+        f"💰 First Correct Answer Reward: {fmt_cents(QUIZ_REWARD_CENTS)}!"
     )
     kb = quiz_kb(0, q.idx, q.options, is_group_auto=True)
     for g in groups:
         try:
-            if img_url:
+            if img_bytes:
+                photo_buf = io.BytesIO(img_bytes)
+                photo_buf.name = "anime_quiz.jpg"
+                await bot.send_photo(chat_id=g["chat_id"], photo=photo_buf, caption=caption, reply_markup=kb)
+            elif img_url:
                 await bot.send_photo(chat_id=g["chat_id"], photo=img_url, caption=caption, reply_markup=kb)
             else:
                 await bot.send_message(chat_id=g["chat_id"], text=caption, reply_markup=kb)
