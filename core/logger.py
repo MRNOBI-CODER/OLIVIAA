@@ -20,16 +20,53 @@ def _mention(user_id: int, name: str) -> str:
 class BotLogger:
     """Sends formatted live events to the configured LOG_GROUP_ID without ever crashing the bot."""
 
-    def __init__(self, log_chat_id: int = 0) -> None:
+    def __init__(self, log_chat_id: int = 0, media_file_id: str = "", media_type: str = "photo") -> None:
         self.log_chat_id = int(log_chat_id or 0)
+        self.media_file_id = (media_file_id or "").strip()
+        self.media_type = (media_type or "photo").strip()
 
     @property
     def enabled(self) -> bool:
         return self.log_chat_id != 0
 
+    def set_target(self, log_chat_id: int) -> None:
+        self.log_chat_id = int(log_chat_id or 0)
+
+    def set_media(self, file_id: str = "", media_type: str = "photo") -> None:
+        self.media_file_id = (file_id or "").strip()
+        self.media_type = (media_type or "photo").strip()
+
     async def send_raw(self, bot, text: str) -> bool:
         if not self.enabled or bot is None:
             return False
+        if self.media_file_id and len(text) <= 1020:
+            try:
+                if self.media_type == "animation" and hasattr(bot, "send_animation"):
+                    await bot.send_animation(
+                        chat_id=self.log_chat_id,
+                        animation=self.media_file_id,
+                        caption=text,
+                        parse_mode="HTML",
+                    )
+                    return True
+                if self.media_type == "video" and hasattr(bot, "send_video"):
+                    await bot.send_video(
+                        chat_id=self.log_chat_id,
+                        video=self.media_file_id,
+                        caption=text,
+                        parse_mode="HTML",
+                    )
+                    return True
+                if hasattr(bot, "send_photo"):
+                    await bot.send_photo(
+                        chat_id=self.log_chat_id,
+                        photo=self.media_file_id,
+                        caption=text,
+                        parse_mode="HTML",
+                    )
+                    return True
+            except Exception as exc:
+                logger.debug("Logger media send failed, falling back to text (%s): %s", self.log_chat_id, exc)
         try:
             await bot.send_message(
                 chat_id=self.log_chat_id,
