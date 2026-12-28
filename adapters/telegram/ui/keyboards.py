@@ -108,7 +108,10 @@ def owner_kb(user_id: int, maintenance: bool, global_voice: bool = False) -> Inl
             _btn("🛡 𝐀ᴅᴍɪɴs", callback_data=make_cb(user_id, "owner", "admins")),
         ],
         [
+            _btn("📡 𝐋ᴏɢɢᴇʀ 𝐒ᴇᴛᴜᴘ", callback_data=make_cb(user_id, "owner", "logger"), style="primary"),
             _btn("📋 𝐀ʟʟ 𝐂ᴏᴍᴍᴀɴᴅs", callback_data=make_cb(user_id, "owner", "cmds")),
+        ],
+        [
             _btn(maint_label, callback_data=make_cb(user_id, "admin_maint"), style="danger" if maintenance else "success"),
         ],
         [_btn("◀ 𝐁ᴀᴄᴋ", callback_data=make_cb(user_id, "home"))],
@@ -142,6 +145,23 @@ def owner_stickers_kb(user_id: int, auto_learn: bool) -> InlineKeyboardMarkup:
     ])
 
 
+def owner_logger_kb(user_id: int, has_id: bool, has_pic: bool) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            _btn("🆔 𝐒ᴇᴛ 𝐋ᴏɢɢᴇʀ 𝐈𝐃", callback_data=make_cb(user_id, "ol_set_id"), style="primary"),
+            _btn("🖼 𝐒ᴇᴛ 𝐋ᴏɢɢᴇʀ 𝐏ɪᴄ", callback_data=make_cb(user_id, "om_pick", "logger_media"), style="primary"),
+        ],
+        [
+            _btn("🧪 𝐓ᴇsᴛ 𝐋ᴏɢɢᴇʀ", callback_data=make_cb(user_id, "ol_test"), style="success" if has_id else None),
+            _btn("🗑 𝐑ᴇᴍᴏᴠᴇ 𝐏ɪᴄ", callback_data=make_cb(user_id, "ol_clr_pic"), style="danger" if has_pic else None),
+        ],
+        [
+            _btn("🚫 𝐃ɪsᴀʙʟᴇ 𝐋ᴏɢɢᴇʀ", callback_data=make_cb(user_id, "ol_clr_id"), style="danger" if has_id else None),
+        ],
+        [_btn("◀ 𝐎ᴡɴᴇʀ 𝐏ᴀɴᴇʟ", callback_data=make_cb(user_id, "owner", "home"))],
+    ])
+
+
 def owner_media_kb(user_id: int, slots: dict) -> InlineKeyboardMarkup:
     def _slot_btn(slot: str, label: str) -> InlineKeyboardButton:
         has_media = bool(slots.get(slot))
@@ -170,6 +190,7 @@ def owner_media_kb(user_id: int, slots: dict) -> InlineKeyboardMarkup:
             _slot_btn("kiss_media", "𝐊ɪss"),
         ],
         [
+            _slot_btn("logger_media", "𝐋ᴏɢɢᴇʀ 𝐏ɪᴄ"),
             _btn("🗑 𝐑ᴇsᴇᴛ 𝐀ʟʟ", callback_data=make_cb(user_id, "om_reset_all"), style="danger"),
         ],
         [_btn("◀ 𝐎ᴡɴᴇʀ 𝐏ᴀɴᴇʟ", callback_data=make_cb(user_id, "owner", "home"))],
