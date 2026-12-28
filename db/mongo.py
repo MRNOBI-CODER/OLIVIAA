@@ -14,6 +14,7 @@ MEDIA_SLOTS = (
     "divorce_media",
     "hug_media",
     "kiss_media",
+    "logger_media",
 )
 
 
@@ -127,6 +128,26 @@ class MongoManager:
         await self.db.bot_config.update_one(
             {"_id": "media_slots"},
             {"$unset": {f"slots.{slot}": ""}, "$set": {"updated_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+
+    async def get_logger_chat_id(self, default: int = 0) -> int:
+        doc = await self.db.bot_config.find_one({"_id": "logger_config"})
+        if not doc or doc.get("chat_id") is None:
+            return int(default or 0)
+        return int(doc.get("chat_id") or 0)
+
+    async def set_logger_chat_id(self, chat_id: int) -> None:
+        await self.db.bot_config.update_one(
+            {"_id": "logger_config"},
+            {"$set": {"chat_id": int(chat_id), "updated_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+
+    async def reset_logger_chat_id(self) -> None:
+        await self.db.bot_config.update_one(
+            {"_id": "logger_config"},
+            {"$set": {"chat_id": 0, "updated_at": datetime.now(timezone.utc)}},
             upsert=True,
         )
 
