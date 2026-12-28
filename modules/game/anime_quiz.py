@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 
 QUIZ_REWARD_CENTS = 15000  # $150 per correct answer
 _image_cache: dict[str, str] = {}
+_image_bytes_cache: dict[str, bytes] = {}
 _recent_by_chat: dict[int, deque[int]] = {}
 
 
@@ -391,29 +392,23 @@ def get_question(idx: int) -> QuizQuestion | None:
     return None
 
 
-async def fetch_quiz_image_url(q: QuizQuestion, timeout: float = 8.0) -> str:
-    """Fetch official high-res anime character photo via Jikan (MyAnimeList) with AniList GraphQL fallback (zero API keys)."""
+async def _resolve_candidate_urls(q: QuizQuestion, timeout: float = 8.0) -> list[str]:
+    """Collect candidate image URLs from AniList Character, Jikan/MAL, and AniList Anime Cover."""
     key = q.character_query.lower()
-    if key in _image_cache:
-        return _image_cache[key]
-    headers = {"User-Agent": "OLIVIA-Bot/1.0"}
-    # Primary: Jikan (MyAnimeList)
-    try:
-        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
-            resp = await client.get("https://api.jikan.moe/v4/characters", params={"q": q.character_query, "limit": 1})
-            if resp.status_code == 200:
-                items = resp.json().get("data") or []
-                if items:
-                    img = ((items[0].get("images") or {}).get("jpg") or {}).get("image_url") or ""
-                    if img:
-                        _image_cache[key] = img
-                        return img
-    except Exception as exc:
-        logger.debug("Jikan anime image fetch skipped for %s: %s", q.character_query, exc)
-    # Fallback: AniList public GraphQL API (free, no key needed)
-    try:
-        gql = "query ($search: String) { Character(search: $search) { image { large medium } } }"
-        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+    urls: list[str] = []
+    cached = _image_cache.get(key)
+    if cached:
+        urls.append(cached)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; OliviaBot/2.0)",
+        "Accept": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=timeout, headers=headers, follow_redirects=True) as client:
+        # 1. Primary: AniList GraphQL Character search (fast, reliable, no strict rate limits)
+        try:
+            gql = "query ($search: String) { Character(search: $search) { image { large medium } } }"
             resp = await client.post(
                 "https://graphql.anilist.co",
                 json={"query": gql, "variables": {"search": q.character_query}},
@@ -421,10 +416,91 @@ async def fetch_quiz_image_url(q: QuizQuestion, timeout: float = 8.0) -> str:
             if resp.status_code == 200:
                 char = ((resp.json().get("data") or {}).get("Character") or {})
                 img_obj = char.get("image") or {}
-                img = img_obj.get("large") or img_obj.get("medium") or ""
-                if img:
-                    _image_cache[key] = img
-                    return img
-    except Exception as exc:
-        logger.debug("AniList anime image fetch skipped for %s: %s", q.character_query, exc)
-    return ""
+                for u in (img_obj.get("large"), img_obj.get("medium")):
+                    if u and "default.jpg" not in u and u not in urls:
+                        urls.append(u)
+        except Exception as exc:
+            logger.debug("AniList character fetch skipped for %s: %s", q.character_query, exc)
+
+        # 2. Fallback: Jikan (MyAnimeList) character search
+        if not urls:
+            try:
+                resp = await client.get(
+                    "https://api.jikan.moe/v4/characters",
+                    params={"q": q.character_query, "limit": 1},
+                )
+                if resp.status_code == 200:
+                    items = resp.json().get("data") or []
+                    if items:
+                        imgs = items[0].get("images") or {}
+                        for fmt in ("jpg", "webp"):
+                            u = (imgs.get(fmt) or {}).get("image_url") or ""
+                            if u and "questionmark" not in u and u not in urls:
+                                urls.append(u)
+            except Exception as exc:
+                logger.debug("Jikan character fetch skipped for %s: %s", q.character_query, exc)
+
+        # 3. Last-resort fallback: AniList Anime Cover Art so a visual ALWAYS appears
+        if not urls and q.anime:
+            try:
+                gql = "query ($search: String) { Media(search: $search, type: ANIME) { coverImage { extraLarge large } } }"
+                resp = await client.post(
+                    "https://graphql.anilist.co",
+                    json={"query": gql, "variables": {"search": q.anime}},
+                )
+                if resp.status_code == 200:
+                    media = ((resp.json().get("data") or {}).get("Media") or {})
+                    cov = media.get("coverImage") or {}
+                    for u in (cov.get("extraLarge"), cov.get("large")):
+                        if u and u not in urls:
+                            urls.append(u)
+            except Exception as exc:
+                logger.debug("AniList anime cover fetch skipped for %s: %s", q.anime, exc)
+
+    if urls:
+        _image_cache[key] = urls[0]
+    return urls
+
+
+async def fetch_quiz_image_url(q: QuizQuestion, timeout: float = 8.0) -> str:
+    """Fetch official high-res anime character photo URL (AniList primary -> Jikan -> Anime cover fallback)."""
+    urls = await _resolve_candidate_urls(q, timeout=timeout)
+    return urls[0] if urls else ""
+
+
+async def fetch_quiz_image_bytes(q: QuizQuestion, timeout: float = 10.0) -> bytes | None:
+    """Download actual image bytes for direct Telegram upload (bypasses Telegram URL hotlink/CDN blocks)."""
+    key = q.character_query.lower()
+    cached = _image_bytes_cache.get(key)
+    if cached:
+        return cached
+
+    urls = await _resolve_candidate_urls(q, timeout=timeout)
+    if not urls:
+        return None
+
+    img_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    async with httpx.AsyncClient(timeout=timeout, headers=img_headers, follow_redirects=True) as client:
+        for url in urls:
+            try:
+                resp = await client.get(url)
+                if resp.status_code == 200 and len(resp.content) > 1000:
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    data = resp.content
+                    is_img = (
+                        ctype.startswith("image/")
+                        or data[:2] == b"\xff\xd8"
+                        or data[:4] == b"\x89PNG"
+                        or data[:4] == b"RIFF"
+                    )
+                    if is_img:
+                        if len(_image_bytes_cache) >= 80:
+                            _image_bytes_cache.clear()
+                        _image_bytes_cache[key] = data
+                        return data
+            except Exception as exc:
+                logger.debug("Quiz image download failed for %s (%s): %s", q.character_query, url, exc)
+    return None
