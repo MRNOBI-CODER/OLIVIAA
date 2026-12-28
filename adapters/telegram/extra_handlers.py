@@ -5,6 +5,7 @@ import html
 import io
 import logging
 import random
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -91,6 +92,44 @@ class ExtraHandlers:
             return False
         return True
 
+    async def _resolve_target(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> tuple[int | None, str]:
+        """Resolve target user by reply, text_mention, user_id, @username, or plain name (no @username needed!)."""
+        msg = update.message
+        if not msg:
+            return None, ""
+        if msg.reply_to_message and msg.reply_to_message.from_user and not msg.reply_to_message.from_user.is_bot:
+            u = msg.reply_to_message.from_user
+            return u.id, (u.first_name or f"User {u.id}")
+        # Check Telegram text_mention entities (works for users without @username)
+        for ent in (msg.entities or []):
+            if getattr(ent, "type", "") == "text_mention" and getattr(ent, "user", None):
+                u = ent.user
+                if not u.is_bot:
+                    return u.id, (u.first_name or f"User {u.id}")
+        if not context.args:
+            return None, ""
+        raw = context.args[0].strip()
+        if raw.isdigit():
+            uid = int(raw)
+            doc = await self.mongo.db.game_accounts.find_one({"user_id": uid}) or await self.mongo.db.users.find_one({"user_id": uid})
+            name = (doc or {}).get("name") or (doc or {}).get("first_name") or f"User {uid}"
+            return uid, str(name)
+        q = raw.lstrip("@").strip()
+        if not q:
+            return None, ""
+        rx = re.compile(f"^{re.escape(q)}", re.IGNORECASE)
+        # Search by username or first_name in users & game_accounts
+        udoc = await self.mongo.db.users.find_one({"$or": [{"username": rx}, {"first_name": rx}, {"name": rx}]})
+        if udoc and udoc.get("user_id"):
+            uid = int(udoc["user_id"])
+            return uid, str(udoc.get("first_name") or udoc.get("name") or q)
+        gdoc = await self.mongo.db.game_accounts.find_one({"name": rx})
+        if gdoc and gdoc.get("user_id"):
+            uid = int(gdoc["user_id"])
+            return uid, str(gdoc.get("name") or q)
+        return None, ""
+
+
     async def _send_with_item_media(
         self,
         message,
@@ -153,11 +192,11 @@ class ExtraHandlers:
         name = event.get("name") or f"User {uid}"
         prize_str = fmt_cents(int(event["prize_cents"]))
         caption = (
-            "🚨 𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ 𝐀ʟᴇʀᴛ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪 🚨\n\n"
-            f"☠ 𝐌ᴏsᴛ 𝐖ᴀɴᴛᴇᴅ: {name} (`{uid}`)\n"
+            "🚨 <b>𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ 𝐀ʟᴇʀᴛ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪</b> 🚨\n\n"
+            f"☠ <b>𝐌ᴏsᴛ 𝐖ᴀɴᴛᴇᴅ:</b> {mention_html(uid, name)} (<code>{uid}</code>)\n"
             f"🔫 𝐊ɪʟʟs: {event.get('kills', 0)} | 💸 𝐑ᴏʙs: {event.get('robs', 0)} | 🔥 𝐂ʀɪᴍᴇ 𝐒ᴄᴏʀᴇ: {event.get('crime_score', 0)}\n"
-            f"💰 𝐑ᴇᴡᴀʀᴅ 𝐏ʀɪᴢᴇ: {prize_str}\n\n"
-            "Eliminate or rob this target via `/kill` or `/rob` to claim the full bounty! 🔥"
+            f"💰 𝐑ᴇᴡᴀʀᴅ 𝐏ʀɪᴢᴇ: <b>{prize_str}</b>\n\n"
+            "Eliminate or rob this target via <code>/kill</code> or <code>/rob</code> to claim the full bounty! 🔥"
         )
 
         dp_file_id: str | None = None
@@ -175,9 +214,9 @@ class ExtraHandlers:
         for cid in targets:
             try:
                 if dp_file_id:
-                    await context.bot.send_photo(chat_id=cid, photo=dp_file_id, caption=caption)
+                    await context.bot.send_photo(chat_id=cid, photo=dp_file_id, caption=caption, parse_mode=ParseMode.HTML)
                 else:
-                    await context.bot.send_message(chat_id=cid, text=caption)
+                    await context.bot.send_message(chat_id=cid, text=caption, parse_mode=ParseMode.HTML)
             except Exception:
                 pass
 
@@ -320,13 +359,9 @@ class ExtraHandlers:
         target_id = update.effective_user.id
         target_name = update.effective_user.first_name or "User"
 
-        if msg.reply_to_message and msg.reply_to_message.from_user and not msg.reply_to_message.from_user.is_bot:
-            target_user = msg.reply_to_message.from_user
-            target_id = target_user.id
-            target_name = target_user.first_name or f"User {target_id}"
-        elif context.args and context.args[0].isdigit():
-            target_id = int(context.args[0])
-            target_name = f"User {target_id}"
+        res_id, res_name = await self._resolve_target(update, context)
+        if res_id:
+            target_id, target_name = res_id, res_name
 
         acc = await self.game.get_or_create_account(target_id, target_name)
         display_name = acc.get("name") or target_name
@@ -335,12 +370,13 @@ class ExtraHandlers:
         net_str = fmt_cents(acc.get("wallet_cents", 0) + acc.get("bank_cents", 0))
         status_str = "☠️ Dead (Use /revive)" if acc.get("is_dead") else "✅ Alive"
         await msg.reply_text(
-            f"💳 𝐁ᴀʟᴀɴᴄᴇ — {display_name}\n\n"
-            f"💰 𝐖ᴀʟʟᴇᴛ: {wallet_str}\n"
-            f"🏦 𝐁ᴀɴᴋ: {bank_str}\n"
-            f"💎 𝐍ᴇᴛ 𝐖ᴏʀᴛʜ: {net_str}\n"
+            f"💳 <b>𝐁ᴀʟᴀɴᴄᴇ</b> — {mention_html(target_id, display_name)}\n\n"
+            f"💰 𝐖ᴀʟʟᴇᴛ: <b>{wallet_str}</b>\n"
+            f"🏦 𝐁ᴀɴᴋ: <b>{bank_str}</b>\n"
+            f"💎 𝐍ᴇᴛ 𝐖ᴏʀᴛʜ: <b>{net_str}</b>\n"
             f"🔫 𝐊ɪʟʟꜱ: {acc.get('kills', 0)} | 💸 𝐑ᴏʙꜱ: {acc.get('robs', 0)}\n"
-            f"🛡 𝐒ᴛᴀᴛᴜꜱ: {status_str}"
+            f"🛡 𝐒ᴛᴀᴛᴜꜱ: {status_str}",
+            parse_mode=ParseMode.HTML,
         )
 
     async def cmd_deposit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -372,7 +408,7 @@ class ExtraHandlers:
     async def cmd_give(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        target = _target_id_from_update(update, context)
+        target, _ = await self._resolve_target(update, context)
         if not target or not context.args:
             await update.message.reply_text("Usage: Reply with `/give <amount>` or use `/give <user_id> <amount>` (9.8% transfer tax applies).")
             return
@@ -387,7 +423,7 @@ class ExtraHandlers:
     async def cmd_gift(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        target = _target_id_from_update(update, context)
+        target, _ = await self._resolve_target(update, context)
         if not target or not context.args:
             await update.message.reply_text(
                 "Reply karke `/gift <item_id>` ya `/gift <user_id> <item_id>` use kar!\n"
@@ -413,7 +449,7 @@ class ExtraHandlers:
     async def cmd_rob(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        target = _target_id_from_update(update, context)
+        target, _ = await self._resolve_target(update, context)
         if not target:
             await update.message.reply_text(
                 "💸 𝐑ᴏʙ 𝐔ꜱᴀɢᴇ\n\nReply to a user with `/rob <amount>` (or `/rob <user_id> <amount>`).\n"
@@ -448,7 +484,7 @@ class ExtraHandlers:
     async def cmd_kill(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        target = _target_id_from_update(update, context)
+        target, _ = await self._resolve_target(update, context)
         if not target:
             await update.message.reply_text("Reply to a user with `/kill` or use `/kill <user_id>` (zero cooldown!).")
             return
@@ -468,34 +504,35 @@ class ExtraHandlers:
         current = await self.game.get_current_auto_wanted()
         top = await self.game.get_rankings("wanted", limit=5)
         board = "\n".join(
-            f"{i}. {r.get('name') or r['user_id']} — {r.get('crime_score', 0)} crimes ({r.get('kills', 0)}K/{r.get('robs', 0)}R)"
+            f"{i}. {mention_html(int(r['user_id']), str(r.get('name') or r['user_id']))} — {r.get('crime_score', 0)} crimes ({r.get('kills', 0)}K/{r.get('robs', 0)}R)"
             for i, r in enumerate(top, 1)
         ) or "No criminal records logged yet."
 
         if current:
-            uid = current["user_id"]
+            uid = int(current["user_id"])
             text = (
-                "🚨 𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ — 𝐋ɪᴠᴇ 𝐓ᴀʀɢᴇᴛ 🚨\n\n"
-                f"☠ Criminal: {current.get('name') or uid} (`{uid}`)\n"
+                "🚨 <b>𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ — 𝐋ɪᴠᴇ 𝐓ᴀʀɢᴇᴛ</b> 🚨\n\n"
+                f"☠ Criminal: {mention_html(uid, str(current.get('name') or uid))} (<code>{uid}</code>)\n"
                 f"🔥 Crime Score: {current.get('crime_score', 0)} ({current.get('kills', 0)} kills, {current.get('robs', 0)} robs)\n"
-                f"💰 Prize: {fmt_cents(current.get('auto_wanted_prize_cents', 0))}\n"
-                "Use `/kill` or `/rob` on the target to claim the reward!\n\n"
-                f"📋 Top Criminals:\n{board}"
+                f"💰 Prize: <b>{fmt_cents(current.get('auto_wanted_prize_cents', 0))}</b>\n"
+                "Use <code>/kill</code> or <code>/rob</code> on the target to claim the reward!\n\n"
+                f"📋 <b>Top Criminals:</b>\n{board}"
             )
             try:
                 photos = await context.bot.get_user_profile_photos(uid, limit=1)
                 if photos and photos.photos and photos.photos[0]:
-                    await update.message.reply_photo(photo=photos.photos[0][-1].file_id, caption=text)
+                    await update.message.reply_photo(photo=photos.photos[0][-1].file_id, caption=text, parse_mode=ParseMode.HTML)
                     return
             except Exception:
                 pass
-            await update.message.reply_text(text)
+            await update.message.reply_text(text, parse_mode=ParseMode.HTML)
             return
 
         await update.message.reply_text(
-            "🚨 𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ 𝐁ᴏᴀʀᴅ\n\n"
-            "No active Auto-Wanted target right now. Auto-Wanted triggers at 3+ combined kills & robberies (Reward: $1,000–$5,000).\n\n"
-            f"📋 Top Criminals:\n{board}"
+            "🚨 <b>𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ 𝐁ᴏᴀʀᴅ</b>\n\n"
+            "No active Auto-Wanted target right now. Auto-Wanted triggers at 3+ combined kills &amp; robberies (Reward: $1,000–$5,000).\n\n"
+            f"📋 <b>Top Criminals:</b>\n{board}",
+            parse_mode=ParseMode.HTML,
         )
 
     async def cmd_revive(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -515,7 +552,7 @@ class ExtraHandlers:
     async def cmd_bounty(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        target = _target_id_from_update(update, context)
+        target, _ = await self._resolve_target(update, context)
         if not target or not context.args:
             cnt = await self.mongo.db.bounties.count_documents({"status": "active"})
             await update.message.reply_text(
@@ -826,7 +863,7 @@ class ExtraHandlers:
     async def cmd_addadmin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not self._is_owner(update.effective_user.id):
             return
-        target = _target_id_from_update(update, context)
+        target, _ = await self._resolve_target(update, context)
         if not target:
             await update.message.reply_text("Usage: `/addadmin <user_id>` ya message pe reply kar.")
             return
@@ -836,9 +873,92 @@ class ExtraHandlers:
     async def cmd_deladmin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not self._is_owner(update.effective_user.id):
             return
-        target = _target_id_from_update(update, context)
+        target, _ = await self._resolve_target(update, context)
         if not target:
             await update.message.reply_text("Usage: `/deladmin <user_id>` ya message pe reply kar.")
             return
         await self.mongo.remove_extra_admin(target)
         await update.message.reply_text(f"🗑 User `{target}` ko Admin se hata diya!")
+
+    # ---------- Tag Without Username (/tag, /tagall) ----------
+
+    async def cmd_tag(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Tag any user by clickable Name even if they have NO @username."""
+        msg = update.message
+        if not msg or not update.effective_user:
+            return
+        tid, tname = await self._resolve_target(update, context)
+        if not tid:
+            await msg.reply_text(
+                "📢 <b>Tag Without Username:</b>\n"
+                "Use <code>/tag &lt;name or user_id&gt; [message]</code> or reply with <code>/tag [message]</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        note = " ".join(context.args[1:] if (not msg.reply_to_message and len(context.args) > 1) else (context.args if msg.reply_to_message else [])).strip()
+        caller = mention_html(update.effective_user.id, update.effective_user.first_name or "Someone")
+        target_tag = mention_html(tid, tname)
+        body = f"📢 {target_tag} — {html.escape(note)}\n<i>(tagged by {caller})</i>" if note else f"📢 {target_tag}, {caller} is calling you!"
+        await msg.reply_text(body, parse_mode=ParseMode.HTML)
+
+    async def cmd_tagall(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Tag active group members by clickable Name (works even without @username)."""
+        msg = update.message
+        chat = update.effective_chat
+        user = update.effective_user
+        if not msg or not chat or not user:
+            return
+        if chat.type == "private":
+            await msg.reply_text("📢 /tagall works in groups!")
+            return
+        # Allow group admins or bot owner/admins
+        allowed = await self._is_admin(user.id)
+        if not allowed:
+            try:
+                member = await context.bot.get_chat_member(chat.id, user.id)
+                allowed = member.status in ("administrator", "creator")
+            except Exception:
+                allowed = False
+        if not allowed:
+            await msg.reply_text("⚠️ Only Group Admins can use /tagall.")
+            return
+
+        reason = " ".join(context.args).strip()
+        header = f"📢 <b>{html.escape(reason)}</b>\n\n" if reason else "📢 <b>Attention Everyone!</b>\n\n"
+
+        # Collect unique users (admins + known active accounts in DB)
+        seen: dict[int, str] = {}
+        try:
+            admins = await context.bot.get_chat_administrators(chat.id)
+            for adm in admins:
+                if adm.user and not adm.user.is_bot:
+                    seen[adm.user.id] = adm.user.first_name or f"User {adm.user.id}"
+        except Exception:
+            pass
+        try:
+            docs = await self.mongo.db.users.find().sort("updated_at", -1).limit(40).to_list(length=40)
+            for d in docs:
+                uid = d.get("user_id")
+                if uid and int(uid) not in seen:
+                    seen[int(uid)] = str(d.get("first_name") or d.get("name") or f"User {uid}")
+        except Exception:
+            pass
+        try:
+            gdocs = await self.mongo.db.game_accounts.find().sort("updated_at", -1).limit(40).to_list(length=40)
+            for d in gdocs:
+                uid = d.get("user_id")
+                if uid and int(uid) not in seen:
+                    seen[int(uid)] = str(d.get("name") or f"User {uid}")
+        except Exception:
+            pass
+
+        items = list(seen.items())[:35]
+        if not items:
+            await msg.reply_text("⚠️ No members found to tag yet.")
+            return
+        for i in range(0, len(items), 5):
+            chunk = items[i : i + 5]
+            tags = " • ".join(mention_html(uid, name) for uid, name in chunk)
+            await msg.reply_text(f"{header if i == 0 else ''}{tags}", parse_mode=ParseMode.HTML)
+            if i + 5 < len(items):
+                await asyncio.sleep(1.5)
