@@ -151,6 +151,14 @@ def main() -> None:
         app.bot_data['tg_logger'] = tg_logger
         await mongo.init_indexes()
         try:
+            saved_log_id = await mongo.get_logger_chat_id(default=settings.log_group_id)
+            tg_logger.set_target(saved_log_id)
+            log_slot = await mongo.get_media_slot("logger_media")
+            if log_slot and log_slot.get("file_id"):
+                tg_logger.set_media(log_slot["file_id"], log_slot.get("media_type", "photo"))
+        except Exception as exc:
+            logger.debug("Logger DB config load skipped: %s", exc)
+        try:
             db_ok = await mongo.ping()
             await tg_logger.log_startup(app.bot, handlers.bot_username, 'V8.5 Ultimate', db_ok, len(router.gemini_keys), len(router.groq_keys))
         except Exception:
