@@ -11,6 +11,7 @@ MEDIA_SLOTS = (
     "help_media",
     "leaderboard_media",
     "marry_media",
+    "divorce_media",
     "hug_media",
     "kiss_media",
 )
