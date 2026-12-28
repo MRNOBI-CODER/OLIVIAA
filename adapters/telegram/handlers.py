@@ -162,6 +162,7 @@ class OliviaHandlers:
         self.heist = HeistManager()
         self._heist_tasks: dict[int, asyncio.Task] = {}
         self.tg_logger = None
+        self.arcade = None
         self.stickers = StickerBrain(mongo.db, router)
         self.maintenance = False
         self.bot_username = settings.telegram_bot_username.lstrip("@")
@@ -2494,6 +2495,9 @@ class OliviaHandlers:
                 self._sync_logger_media(slot, text, mtype)
                 await msg.reply_text(f"✅ `{slot}` banner URL updated live.")
                 return
+
+        if self.arcade and await self.arcade.consume_active_game_input(update, context, text):
+            return
 
         if await self._handle_natural_moderation(update, context, text):
             return
