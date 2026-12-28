@@ -133,7 +133,12 @@ async def _safe_edit(query, text: str, reply_markup=None, parse_mode=None) -> No
         if query.message and (query.message.photo or query.message.animation or query.message.video):
             await query.edit_message_caption(caption=text, reply_markup=reply_markup, parse_mode=parse_mode)
         else:
-            await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
+            await query.edit_message_text(
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode=parse_mode,
+                disable_web_page_preview=True,
+            )
     except BadRequest as exc:
         if "message is not modified" in str(exc).lower():
             return
@@ -928,7 +933,7 @@ class OliviaHandlers:
         uid = update.effective_user.id
         acc = await self.game.get_or_create_account(uid, update.effective_user.first_name or "")
         if not acc.get("bank_opened"):
-            await update.message.reply_text(FUNNY_BANK_TERMS, reply_markup=bank_open_kb(uid))
+            await update.message.reply_text(FUNNY_BANK_TERMS, reply_markup=bank_open_kb(uid), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
             return
         await update.message.reply_text(
             await self._bank_text(update.effective_user),
@@ -1148,7 +1153,9 @@ class OliviaHandlers:
             f"♡ {title('about')}\n\n"
             "Olivia — 21, from Patna, currently studying LLB (2nd Year) in Nalanda.\n"
             "Original digital personality by 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪.\n"
-            "Home: https://t.me/OLIVIAxHOME  •  Developer: https://t.me/EGOxCORE"
+            '🏠 <a href="https://t.me/OLIVIAxHOME">𝐎ʟɪᴠɪᴀ 𝐇ᴏᴍᴇ</a>  •  <a href="https://t.me/EGOxCORE">👑 𝐅ᴏᴜɴᴅᴇʀ</a>',
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
         )
 
     async def cmd_privacy(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1222,8 +1229,9 @@ class OliviaHandlers:
         elif act == "about":
             await _safe_edit(
                 query,
-                f"♡ {title('about')}\n\nOlivia — 21, Patna/Nalanda, LLB 2nd Year.\nOriginal digital personality by 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪.\nHome: https://t.me/OLIVIAxHOME  •  Developer: https://t.me/EGOxCORE",
+                f'♡ {title("about")}\n\nOlivia — 21, Patna/Nalanda, LLB 2nd Year.\nOriginal digital personality by 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪.\n🏠 <a href="https://t.me/OLIVIAxHOME">𝐎ʟɪᴠɪᴀ 𝐇ᴏᴍᴇ</a>  •  <a href="https://t.me/EGOxCORE">👑 𝐅ᴏᴜɴᴅᴇʀ</a>',
                 reply_markup=main_menu_kb(uid, bot_username=self.bot_username),
+                parse_mode=ParseMode.HTML,
             )
         elif act == "privacy":
             await _safe_edit(
@@ -1495,7 +1503,7 @@ class OliviaHandlers:
         elif act == "bank":
             acc = await self.game.get_or_create_account(uid, query.from_user.first_name or "")
             if not acc.get("bank_opened"):
-                await _safe_edit(query, FUNNY_BANK_TERMS, reply_markup=bank_open_kb(uid))
+                await _safe_edit(query, FUNNY_BANK_TERMS, reply_markup=bank_open_kb(uid), parse_mode=ParseMode.HTML)
             else:
                 await _safe_edit(query, await self._bank_text(query.from_user), reply_markup=bank_kb(uid))
         elif act == "bank_open_yes":
@@ -2312,6 +2320,123 @@ class OliviaHandlers:
 
     # ---------- Message, Photo, Video/GIF, Voice, Sticker Handlers ----------
 
+
+    async def _handle_natural_tag(self, update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+        """Naturally tag/call any group member by name or reply when someone asks Olivia ('Olivia Rahul ko tag kar', 'Olivia isko tag kr'). Works even WITHOUT @username!"""
+        msg = update.message
+        user = update.effective_user
+        chat = update.effective_chat
+        if not msg or not user or not chat or chat.type not in ("group", "supergroup"):
+            return False
+
+        low = (text or "").strip().lower()
+        if not low or len(low) > 160:
+            return False
+
+        # Must be addressed to Olivia (either mentions 'olivia' or replies to Olivia)
+        addressed = "olivia" in low
+        reply = getattr(msg, "reply_to_message", None)
+        if not addressed and reply and reply.from_user and reply.from_user.is_bot:
+            if not self.bot_username or (reply.from_user.username or "").lower() == self.bot_username.lower():
+                addressed = True
+        if not addressed:
+            return False
+
+        # Detect natural tag / call intent
+        if not re.search(r"\b(tag|mention|bula|bulao|bulade|bula\s+de|ping)\b", low):
+            return False
+
+        target_id: int | None = None
+        target_name: str = ""
+        extra_note: str = ""
+
+        # 1. If replying to a real human user (e.g. "olivia isko tag kar")
+        if reply and reply.from_user and not reply.from_user.is_bot:
+            target_id = reply.from_user.id
+            target_name = reply.from_user.first_name or f"User {target_id}"
+        else:
+            # 2. Check Telegram text_mention entity
+            for ent in (msg.entities or []):
+                if getattr(ent, "type", "") == "text_mention" and getattr(ent, "user", None) and not ent.user.is_bot:
+                    target_id = ent.user.id
+                    target_name = ent.user.first_name or f"User {target_id}"
+                    break
+
+        # 3. Extract name from natural Hinglish/English phrasing
+        extracted_name = ""
+        if not target_id:
+            # Remove "olivia" & punctuation noise
+            cleaned = re.sub(r"\bolivia\b[,!?:\-]*", " ", text, flags=re.IGNORECASE).strip()
+            # Optional trailing message after "bol" / "bolna" / "keh de" / "say"
+            m_note = re.search(r"\b(?:bol|bolna|bol\s+de|keh\s+de|say)\s+(.+)$", cleaned, flags=re.IGNORECASE)
+            if m_note:
+                extra_note = m_note.group(1).strip()[:100]
+                cleaned = cleaned[:m_note.start()].strip()
+
+            # Pattern A: "<name> ko tag/bula/mention/ping ..."
+            m_ko = re.search(
+                r"(?:^|\s)([@\w][\w.\-]{1,28})\s+ko\s+(?:tag|mention|bula|bulao|bulade|bula\s+de|ping)\b",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+            # Pattern B: "tag/mention/bula/ping <name>"
+            m_after = re.search(
+                r"\b(?:tag|mention|bula|bulao|bulade|bula\s+de|ping)\s+(?:kar|kr|kardo|krdo|kar\s+de|kr\s+de|de|na|zara|jara)?\s*([@\w][\w.\-]{1,28})",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+            cand = ""
+            if m_ko:
+                cand = m_ko.group(1)
+            elif m_after:
+                cand = m_after.group(1)
+
+            stop_words = {
+                "isko", "ise", "usko", "use", "kar", "kr", "karo", "kardo", "krdo",
+                "de", "do", "na", "yaar", "bhai", "pls", "please", "zara", "jara",
+                "ko", "ek", "baar", "mujhe", "me", "sabko", "everyone", "all",
+            }
+            cand_clean = cand.lstrip("@").strip()
+            if cand_clean and cand_clean.lower() not in stop_words:
+                extracted_name = cand_clean
+                rx_prefix = re.compile(f"^{re.escape(cand_clean)}", re.IGNORECASE)
+                rx_any = re.compile(re.escape(cand_clean), re.IGNORECASE)
+                doc = (
+                    await self.mongo.db.users.find_one({"$or": [{"username": rx_prefix}, {"first_name": rx_prefix}, {"name": rx_prefix}]})
+                    or await self.mongo.db.game_accounts.find_one({"name": rx_prefix})
+                    or await self.mongo.db.users.find_one({"$or": [{"first_name": rx_any}, {"name": rx_any}]})
+                    or await self.mongo.db.game_accounts.find_one({"name": rx_any})
+                )
+                if doc and doc.get("user_id"):
+                    target_id = int(doc["user_id"])
+                    target_name = str(doc.get("first_name") or doc.get("name") or cand_clean)
+
+        if not target_id:
+            if extracted_name:
+                await msg.reply_text(
+                    f"Yaar '{extracted_name}' abhi mere record mein nahi mila — ek baar unko group mein message karne bol ya unke message pe reply karke bol 'olivia isko tag kar' 🌚"
+                )
+                return True
+            return False
+
+        caller_tag = mention_html(user.id, user.first_name or "Koi")
+        target_tag = mention_html(target_id, target_name)
+        if extra_note:
+            reply_html = random.choice([
+                f"Oye {target_tag}, {caller_tag} bol raha hai: <i>{html.escape(extra_note)}</i> 👀",
+                f"Sun {target_tag}, {caller_tag} ne bola hai — {html.escape(extra_note)} 🌚",
+                f"Haan kar diya tag! {target_tag} jaldi dekh, {caller_tag} bol raha hai: {html.escape(extra_note)} 😭😂",
+            ])
+        else:
+            reply_html = random.choice([
+                f"Oye {target_tag}, {caller_tag} yaad kar raha hai tujhe — kahan gayab hai? 🌚",
+                f"Aaja {target_tag}, {caller_tag} bula raha hai tujhe jaldi aa 😭😂",
+                f"{target_tag} sun na, {caller_tag} tere liye puch raha tha — online aa ja! 👀",
+                f"Haan kar diya tag — oye {target_tag}, dekh {caller_tag} kya bol raha hai ✨",
+            ])
+        await msg.reply_text(reply_html, parse_mode=ParseMode.HTML)
+        return True
+
     async def _handle_natural_moderation(self, update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
         """Let Group Admins/Owner naturally tell Olivia 'Olivia isko ban/mute karde' — she asks naturally, then executes on confirmation!"""
         msg = update.message
@@ -2500,6 +2625,9 @@ class OliviaHandlers:
             return
 
         if await self._handle_natural_moderation(update, context, text):
+            return
+
+        if await self._handle_natural_tag(update, context, text):
             return
 
         # Replied-photo / replied-sticker vision: if user replies to a photo or static sticker with text,
