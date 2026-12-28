@@ -85,7 +85,7 @@ class ModHandlers:
         user = update.effective_user
         if not chat or not user or chat.type not in ("group", "supergroup"):
             if update.message:
-                await update.message.reply_text("Ye command sirf groups mein kaam karti hai.")
+                await update.message.reply_text("This command can only be used in groups.")
             return False
         if await self._is_bot_admin(user.id):
             return True
@@ -131,14 +131,14 @@ class ModHandlers:
             await update.message.reply_text("Kisi message pe reply karke `/ban [reason]` ya `/ban <user_id>` use kar.")
             return
         if await self._target_protected(chat.id, tid, context):
-            await update.message.reply_text("Admin ya Owner ko ban nahi kar sakti!")
+            await update.message.reply_text("Cannot ban a Group Admin or Bot Owner.")
             return
         reason = " ".join(context.args[1:] if (not update.message.reply_to_message and len(context.args) > 1) else context.args).strip()
         try:
             await context.bot.ban_chat_member(chat_id=chat.id, user_id=tid)
             note = f"\n📝 Reason: {html.escape(reason)}" if reason else ""
             await update.message.reply_text(
-                f"🔨 𝐁ᴀɴɴᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} ko group se ban kar diya gaya!{note}",
+                f"🔨 𝐁ᴀɴɴᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} has been banned from the group.{note}",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
@@ -155,7 +155,7 @@ class ModHandlers:
         try:
             await context.bot.unban_chat_member(chat_id=chat.id, user_id=tid, only_if_banned=True)
             await update.message.reply_text(
-                f"✅ 𝐔ɴʙᴀɴɴᴇᴅ\n\n{_mention(tid, tname)} ab dobara group join kar sakta hai!",
+                f"✅ 𝐔ɴʙᴀɴɴᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} has been unbanned and may rejoin.",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
@@ -170,7 +170,7 @@ class ModHandlers:
             await update.message.reply_text("Reply karke `/kick` ya `/kick <user_id>` use kar.")
             return
         if await self._target_protected(chat.id, tid, context):
-            await update.message.reply_text("Admin ya Owner ko kick nahi kar sakti!")
+            await update.message.reply_text("Cannot kick a Group Admin or Bot Owner.")
             return
         try:
             await context.bot.ban_chat_member(chat_id=chat.id, user_id=tid)
@@ -191,7 +191,7 @@ class ModHandlers:
             await update.message.reply_text("Reply karke `/mute [minutes]` ya `/mute <user_id> [minutes]` use kar (default 60 min).")
             return
         if await self._target_protected(chat.id, tid, context):
-            await update.message.reply_text("Admin ya Owner ko mute nahi kar sakti!")
+            await update.message.reply_text("Cannot mute a Group Admin or Bot Owner.")
             return
         mins = 60
         dur_arg = context.args[1] if (not update.message.reply_to_message and len(context.args) >= 2) else (context.args[0] if (update.message.reply_to_message and context.args) else "")
@@ -206,7 +206,7 @@ class ModHandlers:
                 until_date=until,
             )
             await update.message.reply_text(
-                f"🔇 𝐌ᴜᴛᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} ko {mins} minutes ke liye mute kar diya gaya!",
+                f"🔇 𝐌ᴜᴛᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} has been muted for {mins} minutes.",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
@@ -238,7 +238,7 @@ class ModHandlers:
                 ),
             )
             await update.message.reply_text(
-                f"🔊 𝐔ɴᴍᴜᴛᴇᴅ\n\n{_mention(tid, tname)} ab phir se bol sakta hai!",
+                f"🔊 𝐔ɴᴍᴜᴛᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} can now send messages again.",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
@@ -253,7 +253,7 @@ class ModHandlers:
             await update.message.reply_text("Reply karke `/warn [reason]` use kar (3 warns = 1h auto-mute).")
             return
         if await self._target_protected(chat.id, tid, context):
-            await update.message.reply_text("Admin ya Owner ko warn nahi kar sakti!")
+            await update.message.reply_text("Cannot warn a Group Admin or Bot Owner.")
             return
         res = await self.mongo.db.group_warns.find_one_and_update(
             {"chat_id": chat.id, "user_id": tid},
@@ -274,7 +274,7 @@ class ModHandlers:
             except Exception:
                 pass
             await update.message.reply_text(
-                f"⚠️ 3/3 𝐖ᴀʀɴs — {_mention(tid, tname)} ko 1 ghante ke liye auto-mute kar diya gaya!",
+                f"⚠️ 3/3 𝐖ᴀʀɴɪɴɢꜱ — {_mention(tid, tname)} has been auto-muted for 1 hour.",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -298,11 +298,11 @@ class ModHandlers:
         if not update.message or not await self._can_moderate(update, context):
             return
         if not update.message.reply_to_message:
-            await update.message.reply_text("Jis message ko pin karna hai uspe reply karke `/pin` likh.")
+            await update.message.reply_text("Reply to a message with `/pin` to pin it.")
             return
         try:
             await update.message.reply_to_message.pin(disable_notification=False)
-            await update.message.reply_text("📌 Message pin ho gaya!")
+            await update.message.reply_text("📌 Message pinned.")
         except Exception as exc:
             await update.message.reply_text(f"❌ Pin fail hua: {str(exc)[:120]}")
 
@@ -314,7 +314,7 @@ class ModHandlers:
                 await update.message.reply_to_message.unpin()
             else:
                 await context.bot.unpin_chat_message(chat_id=update.effective_chat.id)
-            await update.message.reply_text("📌 Message unpin ho gaya!")
+            await update.message.reply_text("📌 Message unpinned.")
         except Exception as exc:
             await update.message.reply_text(f"❌ Unpin fail hua: {str(exc)[:120]}")
 
@@ -322,7 +322,7 @@ class ModHandlers:
         if not update.message or not await self._can_moderate(update, context):
             return
         if not update.message.reply_to_message:
-            await update.message.reply_text("Jis message ko delete karna hai uspe reply karke `/del` likh.")
+            await update.message.reply_text("Reply to a message with `/del` to delete it.")
             return
         try:
             await update.message.reply_to_message.delete()
@@ -366,10 +366,10 @@ class ModHandlers:
         if not update.message or not update.effective_chat:
             return
         if update.effective_chat.type not in ("group", "supergroup"):
-            await update.message.reply_text("Group rules sirf groups mein dekhe ja sakte hain.")
+            await update.message.reply_text("Group rules are only available inside groups.")
             return
         grp = await self.mongo.db.groups.find_one({"chat_id": update.effective_chat.id}) or {}
-        rules = grp.get("rules") or "1. Sabki respect karo\n2. Spam ya promotional links mat bhejo\n3. Masti karo par limits mein raho!"
+        rules = grp.get("rules") or "1. Treat everyone with respect.\n2. No spam, scams, or unauthorized promotions.\n3. Keep the chat fun and within limits."
         await update.message.reply_text(f"📜 𝐆ʀᴏᴜᴘ 𝐑ᴜʟᴇs — {update.effective_chat.title or 'Group'}\n\n{rules}")
 
     async def cmd_setrules(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
