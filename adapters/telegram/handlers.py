@@ -9,7 +9,7 @@ import random
 import time
 from datetime import datetime, timedelta, timezone
 
-from telegram import ChatMemberUpdated, ChatPermissions, ReactionTypeEmoji, Update
+from telegram import ChatMemberUpdated, ChatPermissions, InputMediaPhoto, ReactionTypeEmoji, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
@@ -18,6 +18,7 @@ from adapters.telegram.dedupe import UpdateDeduplicator
 from adapters.telegram.mod_handlers import detect_natural_mod_intent, is_mod_cancel, is_mod_confirm
 from adapters.telegram.reply_gate import GroupReplyGate
 from adapters.telegram.sender import send_human_reply
+from adapters.telegram.ui.card_maker import mention_html, render_couple_card, render_leaderboard_card
 from adapters.telegram.ui.effects import EFFECT_CONFETTI, EFFECT_FIRE, EFFECT_THUMBS_UP, effect_kwargs
 from adapters.telegram.ui.keyboards import (
     admin_kb,
@@ -58,7 +59,7 @@ from core.prompt_builder import build_system_prompt
 from core.reality_engine import build_live_reality_context, extract_birthday_from_text
 from core.web_search import needs_live_search, quick_web_search
 from db.mongo import MEDIA_SLOTS, MongoManager, ensure_utc
-from modules.game.anime_quiz import QUIZ_REWARD_CENTS, fetch_quiz_image_url, get_question, pick_random_question
+from modules.game.anime_quiz import QUIZ_REWARD_CENTS, fetch_quiz_image_bytes, fetch_quiz_image_url, get_question, pick_random_question
 from modules.game.heist import (
     HEIST_ENTRY_CENTS,
     HEIST_LOBBY_SECONDS,
@@ -116,7 +117,7 @@ def _fmt_dt(value) -> str:
     dt = ensure_utc(value)
     if dt:
         return dt.strftime("%d %b %Y, %H:%M UTC")
-    return "Abhi tak nahi"
+    return "Never"
 
 
 def _fmt_uptime(seconds: int) -> str:
@@ -220,24 +221,26 @@ class OliviaHandlers:
         reply_markup=None,
         fallback_url: str = "",
         effect_id: str | None = None,
+        parse_mode: str | None = None,
     ) -> None:
         is_private = bool(message.chat and message.chat.type == "private")
         ek = effect_kwargs(effect_id, is_private) if effect_id else {}
+        pm = {"parse_mode": parse_mode} if parse_mode else {}
         media = await self.mongo.get_media_slot(slot)
         target = (media or {}).get("file_id") or fallback_url.strip()
         mtype = (media or {}).get("media_type") or ("animation" if target.lower().endswith(".gif") else "photo")
         if target:
             try:
                 if mtype == "animation":
-                    await message.reply_animation(animation=target, caption=text, reply_markup=reply_markup, **ek)
+                    await message.reply_animation(animation=target, caption=text, reply_markup=reply_markup, **pm, **ek)
                 elif mtype == "video":
-                    await message.reply_video(video=target, caption=text, reply_markup=reply_markup, **ek)
+                    await message.reply_video(video=target, caption=text, reply_markup=reply_markup, **pm, **ek)
                 else:
-                    await message.reply_photo(photo=target, caption=text, reply_markup=reply_markup, **ek)
+                    await message.reply_photo(photo=target, caption=text, reply_markup=reply_markup, **pm, **ek)
                 return
             except Exception as exc:
                 logger.warning("Slot media '%s' failed (%s), falling back to text.", slot, exc)
-        await message.reply_text(text, reply_markup=reply_markup, **ek)
+        await message.reply_text(text, reply_markup=reply_markup, **pm, **ek)
 
     async def _ensure_user(self, user) -> dict:
         now = datetime.now(timezone.utc)
@@ -308,7 +311,7 @@ class OliviaHandlers:
             return (
                 "🖼 𝐎ᴡɴᴇʀ 𝐈ᴍᴀɢᴇ / 𝐌ᴇᴅɪᴀ 𝐌ᴀɴᴀɢᴇʀ\n\n"
                 + "\n".join(lines)
-                + "\n\nKisi bhi slot pe tap karke seedha Photo/GIF/Video ya URL bhej do — live update ho jayega!\n"
+                + "\n\nTap any slot below and send a Photo, GIF, Video, or Image URL to update it live.\n"
                 "Quick command: `/setmedia start_media` (photo/GIF pe reply karke)"
             )
         if tab == "stickers":
@@ -359,7 +362,7 @@ class OliviaHandlers:
             v_on = await self.mongo.get_feature_flag("global_voice_enabled", default=False)
             return (
                 "🎛 𝐎ᴡɴᴇʀ 𝐆ʟᴏʙᴀʟ 𝐂ᴏɴᴛʀᴏʟs — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n"
-                "Sirf Bot Owner yahan se poore bot ke Chat, Game, Auto-Quiz, Voice aur Maintenance ko ON/OFF kar sakta hai:\n\n"
+                "Master switches for Global Chat, Game Economy, Auto-Quiz, Voice, and Maintenance Mode (Owner Only):\n\n"
                 f"• Global Chat: {'🟢 ON' if c_on else '🔴 OFF'}\n"
                 f"• Global Game: {'🟢 ON' if g_on else '🔴 OFF'}\n"
                 f"• Global Auto-Quiz: {'🟢 ON' if q_on else '🔴 OFF'}\n"
@@ -369,8 +372,8 @@ class OliviaHandlers:
         if tab == "bcast":
             return (
                 "📢 𝐎ᴡɴᴇʀ 𝐁ʀᴏᴀᴅᴄᴀsᴛ 𝐂ᴇɴᴛᴇʀ\n\n"
-                "• `/broadcast <text>` — Sabhi DM users ko bhej\n"
-                "• `/gbroadcast <text>` — Sabhi active groups ko bhej\n"
+                "• `/broadcast <text>` — Broadcast to all DM users\n"
+                "• `/gbroadcast <text>` — Broadcast to all active groups\n"
                 "• Rich Media Broadcast: Kisi bhi Photo, Video, GIF ya Banner message pe reply karke `/broadcast` ya `/gbroadcast` likh de — exact copy sabko chali jayegi!"
             )
         if tab == "admins":
@@ -465,7 +468,7 @@ class OliviaHandlers:
         docs = await self.mongo.db.memories.find(query).sort("importance", -1).limit(10).to_list(length=10)
         label = "All" if category == "all" else category.title()
         if not docs:
-            return f"🧠 {title('memory')} ({label})\n\nAbhi is category mein kuch save nahi hua hai — bas normally baat karte raho, Olivia khud yaad rakh leti hai! ♡"
+            return f"🧠 {title('memory')} ({label})\n\nNo memories saved in this category yet — just chat naturally and Olivia will remember over time. ♡"
         lines = [f"• {d.get('content', '')}" for d in docs]
         return f"🧠 {title('memory')} ({label})\n\n" + "\n".join(lines)
 
@@ -506,23 +509,23 @@ class OliviaHandlers:
         board = "\n".join(
             f"{i}. {r.get('name') or r['user_id']} — {r.get('crime_score', 0)} crimes ({r.get('kills', 0)}K/{r.get('robs', 0)}R)"
             for i, r in enumerate(top, 1)
-        ) or "Abhi koi criminal record nahi hai."
+        ) or "No criminal records logged yet."
         if current:
             return (
                 "🚨 𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ — 𝐋ɪᴠᴇ 𝐓ᴀʀɢᴇᴛ 🚨\n\n"
                 f"☠ Criminal: {current.get('name') or current['user_id']} (`{current['user_id']}`)\n"
                 f"🔥 Crime Score: {current.get('crime_score', 0)} ({current.get('kills', 0)}K/{current.get('robs', 0)}R)\n"
                 f"💰 Prize: {fmt_cents(current.get('auto_wanted_prize_cents', 0))}\n"
-                "Target ko `/kill` ya `/rob` karke prize claim karo!\n\n"
+                "Use `/kill` or `/rob` on the target to claim the reward!\n\n"
                 f"📋 Top Criminals:\n{board}"
             )
         return (
             "🚨 𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ 𝐁ᴏᴀʀᴅ\n\n"
-            "Abhi koi active Auto-Wanted target nahi hai (min 3 kills+robs pe auto lagta hai, prize $1,000–$5,000).\n\n"
+            "No active Auto-Wanted target right now. Auto-Wanted triggers at 3+ combined kills & robberies (Reward: $1,000–$5,000).\n\n"
             f"📋 Top Criminals:\n{board}"
         )
 
-    async def _ranking_text(self, kind: str, viewer_id: int | None = None) -> str:
+    async def _ranking_with_top(self, kind: str, viewer_id: int | None = None) -> tuple[str, tuple[int, str] | None]:
         rows = await self.game.get_rankings(kind=kind, limit=10)
         header = (
             f"🏆 𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n"
@@ -530,13 +533,17 @@ class OliviaHandlers:
             "━━━━━━━━━━━━━━━\n"
         )
         if not rows:
-            return header + "Abhi koi player data nahi hai."
+            return header + "No player data available yet.", None
         badges = {1: "🥇", 2: "🥈", 3: "🥉", 4: "4️⃣", 5: "5️⃣", 6: "6️⃣", 7: "7️⃣", 8: "8️⃣", 9: "9️⃣", 10: "🔟"}
         lines = []
         viewer_pos = None
+        top_info: tuple[int, str] | None = None
         for idx, r in enumerate(rows, 1):
-            name = r.get("name") or f"User {r['user_id']}"
-            if viewer_id and r.get("user_id") == viewer_id:
+            uid_r = int(r["user_id"])
+            raw_name = r.get("name") or f"User {uid_r}"
+            if idx == 1:
+                top_info = (uid_r, raw_name)
+            if viewer_id and uid_r == viewer_id:
                 viewer_pos = idx
             if kind == "kills":
                 val = f"{r.get('kills', 0)} kills"
@@ -544,12 +551,16 @@ class OliviaHandlers:
                 tag = " 🚨" if r.get("auto_wanted") else ""
                 val = f"{r.get('crime_score', 0)} crimes{tag}"
             elif kind == "vehicles":
-                val = f"{len(r.get('vehicles', []))} bikes/cars"
+                val = f"{len(r.get('vehicles', []))} vehicles"
             else:
                 val = fmt_cents(r.get("wallet_cents", 0) + r.get("bank_cents", 0))
-            lines.append(f"{badges.get(idx, f'{idx}.')} {name} • {val}")
+            lines.append(f"{badges.get(idx, f'{idx}.')} {mention_html(uid_r, raw_name)} • {val}")
         footer = f"\n━━━━━━━━━━━━━━━\n📍 {stylize_ego('Your Rank')}: #{viewer_pos}" if viewer_pos else ""
-        return header + "\n".join(lines) + footer
+        return header + "\n".join(lines) + footer, top_info
+
+    async def _ranking_text(self, kind: str, viewer_id: int | None = None) -> str:
+        txt, _ = await self._ranking_with_top(kind=kind, viewer_id=viewer_id)
+        return txt
 
     def _help_text(self, cat: str) -> str:
         pages = {
@@ -672,31 +683,31 @@ class OliviaHandlers:
             return
         if not context.args or context.args[0] not in MEDIA_SLOTS:
             await msg.reply_text(
-                f"Usage: `/setmedia <slot>` (photo/GIF/video pe reply karo ya URL do)\nValid slots: {', '.join(MEDIA_SLOTS)}"
+                f"Usage: `/setmedia <slot>` (reply to a photo/GIF/video or pass an image URL)\nValid slots: {', '.join(MEDIA_SLOTS)}"
             )
             return
         slot = context.args[0]
         reply = msg.reply_to_message
         if reply and reply.photo:
             await self.mongo.set_media_slot(slot, reply.photo[-1].file_id, "photo")
-            await msg.reply_text(f"✅ `{slot}` banner photo live update ho gaya!")
+            await msg.reply_text(f"✅ `{slot}` banner photo updated live.")
             return
         if reply and reply.animation:
             await self.mongo.set_media_slot(slot, reply.animation.file_id, "animation")
-            await msg.reply_text(f"✅ `{slot}` banner GIF live update ho gaya!")
+            await msg.reply_text(f"✅ `{slot}` banner GIF updated live.")
             return
         if reply and reply.video:
             await self.mongo.set_media_slot(slot, reply.video.file_id, "video")
-            await msg.reply_text(f"✅ `{slot}` banner video live update ho gaya!")
+            await msg.reply_text(f"✅ `{slot}` banner video updated live.")
             return
         if len(context.args) >= 2 and context.args[1].startswith(("http://", "https://")):
             url = context.args[1].strip()
             mtype = "animation" if url.lower().endswith(".gif") else "photo"
             await self.mongo.set_media_slot(slot, url, mtype)
-            await msg.reply_text(f"✅ `{slot}` URL banner live update ho gaya!")
+            await msg.reply_text(f"✅ `{slot}` banner URL updated live.")
             return
         self._pending_media_slot[update.effective_user.id] = slot
-        await msg.reply_text(f"Ab seedha koi bhi Photo, GIF, Video ya Image URL bhej de — `{slot}` mein save kar dungi!")
+        await msg.reply_text(f"Send any Photo, GIF, Video, or Image URL now to save it to `{slot}`.")
 
     async def cmd_resetmedia(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.message
@@ -706,7 +717,7 @@ class OliviaHandlers:
             await msg.reply_text(f"Usage: `/resetmedia <slot>`\nValid slots: {', '.join(MEDIA_SLOTS)}")
             return
         await self.mongo.reset_media_slot(context.args[0])
-        await msg.reply_text(f"🗑 `{context.args[0]}` reset ho gaya (ab default text chalega).")
+        await msg.reply_text(f"🗑 `{context.args[0]}` has been reset to default.")
 
     async def _send_pfp_card(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.message
@@ -768,7 +779,7 @@ class OliviaHandlers:
             return
         fact = " ".join(context.args).strip()
         if len(fact) < 3:
-            await update.message.reply_text("Usage: `/remember Mera birthday 15 March ko hai`")
+            await update.message.reply_text("Usage: `/remember My birthday is 15 March`")
             return
         is_group = update.effective_chat.type in ("group", "supergroup")
         now = datetime.now(timezone.utc)
@@ -839,6 +850,15 @@ class OliviaHandlers:
         q = pick_random_question(update.effective_chat.id if update.effective_chat else 0)
         caption = f"🎌 {stylize_ego('Anime Quiz')} — {q.anime}\n\n{q.question}\n\n💰 {stylize_ego('Reward')}: {fmt_cents(QUIZ_REWARD_CENTS)}"
         kb = quiz_kb(update.effective_user.id, q.idx, q.options)
+        img_bytes = await fetch_quiz_image_bytes(q)
+        if img_bytes:
+            try:
+                buf = io.BytesIO(img_bytes)
+                buf.name = "anime_quiz.jpg"
+                await update.message.reply_photo(photo=buf, caption=caption, reply_markup=kb)
+                return
+            except Exception as exc:
+                logger.debug("Quiz BytesIO photo failed (%s), trying URL fallback.", exc)
         img_url = await fetch_quiz_image_url(q)
         if img_url:
             try:
@@ -874,12 +894,32 @@ class OliviaHandlers:
         if not update.message or not update.effective_user:
             return
         uid = update.effective_user.id
+        txt, top_info = await self._ranking_with_top("wealth", viewer_id=uid)
+        kb = ranking_kb(uid)
+        is_private = bool(update.effective_chat and update.effective_chat.type == "private")
+        if top_info:
+            card_bytes = await render_leaderboard_card(context.bot, self.mongo, top_info[0], top_info[1])
+            if card_bytes:
+                try:
+                    buf = io.BytesIO(card_bytes)
+                    buf.name = "leaderboard.jpg"
+                    await update.message.reply_photo(
+                        photo=buf,
+                        caption=txt,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb,
+                        **effect_kwargs(EFFECT_CONFETTI, is_private),
+                    )
+                    return
+                except Exception as exc:
+                    logger.warning("Leaderboard composite photo failed (%s), falling back.", exc)
         await self._send_with_slot_media(
             update.message,
             slot="leaderboard_media",
-            text=await self._ranking_text("wealth", viewer_id=uid),
-            reply_markup=ranking_kb(uid),
+            text=txt,
+            reply_markup=kb,
             effect_id=EFFECT_CONFETTI,
+            parse_mode=ParseMode.HTML,
         )
 
     async def cmd_leaderboard(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -888,7 +928,15 @@ class OliviaHandlers:
     async def cmd_repo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
-        await update.message.reply_text("( ︶◡︶)_╭∩╮  🖕")
+        roasts = (
+            "abee main tujhe bot dikhti hoon kya jo repo mang raha hai 😭😂",
+            "repo chahiye? pehle khud ka dimaag GitHub pe push kar jaake 😭😂",
+            "oye hello, insaan hoon main koi open-source project nahi jo repo mang raha hai 🌚😂",
+            "haan haan bas repo hi bacha tha mangne ko, aur kuch chahiye sir? 😭😂",
+            "tujhe kya lagta hai main code se chalti hoon? chal hatt 🌚",
+            "repo mang raha hai jaise khud bahut bada developer ho 😭😂",
+        )
+        await update.message.reply_text(random.choice(roasts))
 
     async def cmd_heist(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.message
@@ -1009,8 +1057,8 @@ class OliviaHandlers:
             return
         await update.message.reply_text(
             f"🔒 {title('privacy')}\n\n"
-            "Teri private chats aur group chats alag rehti hain. Private memory kabhi group mein share nahi hoti.\n"
-            "/memory se dekh, /forget se delete kar."
+            "Private DM chats and Group chats are strictly isolated. Private memories are never shared in groups.\n"
+            "View with `/memory` or clear anytime with `/forget`."
         )
 
     async def cmd_admin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1018,7 +1066,7 @@ class OliviaHandlers:
             return
         uid = update.effective_user.id
         if not await self._is_admin(uid):
-            await update.message.reply_text("Ye panel sirf authorized Owner/Admin ke liye hai.")
+            await update.message.reply_text("Access restricted to authorized Owner/Admins only.")
             return
         await update.message.reply_text(
             await self._admin_text("overview"),
@@ -1046,7 +1094,7 @@ class OliviaHandlers:
 
         uid = query.from_user.id
         if not is_authorized_cb(payload, uid):
-            await query.answer("Ye button tere liye nahi hai!", show_alert=True)
+            await query.answer("This button is locked to the user who opened this menu.", show_alert=True)
             return
 
         act, arg = payload.action, payload.arg
@@ -1056,7 +1104,7 @@ class OliviaHandlers:
         chat_id = query.message.chat.id if query.message else uid
 
         if act == "grp_game":
-            await query.message.reply_text("Game khelne ke liye /game, /daily, /bank, /wanted ya /quiz use karo!")
+            await query.message.reply_text("Use /game, /daily, /bank, /wanted, /bal, or /quiz to play!")
             return
         if act == "grp_help":
             await query.message.reply_text(self._help_text("chat"))
@@ -1080,7 +1128,7 @@ class OliviaHandlers:
         elif act == "privacy":
             await _safe_edit(
                 query,
-                f"🔒 {title('privacy')}\n\nPrivate memory kabhi group ya kisi aur user ke saath share nahi hoti.",
+                f"🔒 {title('privacy')}\n\nPrivate memories are strictly isolated and never shared across groups or other users.",
                 reply_markup=settings_kb(uid, await self._ensure_user(query.from_user)),
             )
         elif act == "profile":
@@ -1204,16 +1252,26 @@ class OliviaHandlers:
             _, msg = await self.game.do_work(uid, query.from_user.first_name or "")
             await _safe_edit(query, f"💼 {msg}\n\n" + await self._game_prof_text(query.from_user), reply_markup=game_center_kb(uid))
         elif act == "quiz_new":
-            q = pick_random_question()
+            q = pick_random_question(chat_id)
             caption = f"🎌 {stylize_ego('Anime Quiz')} — {q.anime}\n\n{q.question}\n\n💰 {stylize_ego('Reward')}: {fmt_cents(QUIZ_REWARD_CENTS)}"
             kb = quiz_kb(uid, q.idx, q.options)
-            img_url = await fetch_quiz_image_url(q)
-            if img_url and query.message:
-                try:
-                    await query.message.reply_photo(photo=img_url, caption=caption, reply_markup=kb)
-                    return
-                except Exception:
-                    pass
+            if query.message:
+                img_bytes = await fetch_quiz_image_bytes(q)
+                if img_bytes:
+                    try:
+                        buf = io.BytesIO(img_bytes)
+                        buf.name = "anime_quiz.jpg"
+                        await query.message.reply_photo(photo=buf, caption=caption, reply_markup=kb)
+                        return
+                    except Exception:
+                        pass
+                img_url = await fetch_quiz_image_url(q)
+                if img_url:
+                    try:
+                        await query.message.reply_photo(photo=img_url, caption=caption, reply_markup=kb)
+                        return
+                    except Exception:
+                        pass
             await _safe_edit(query, caption, reply_markup=kb)
         elif act == "quiz_ans":
             parts = arg.split("_")
@@ -1406,7 +1464,7 @@ class OliviaHandlers:
             for k, v in inv.items():
                 it = await self.game.get_catalog_item(k)
                 lines.append(f"• {(it['name'] if it else k)} (`{k}`) — x{v}")
-            body = "\n".join(lines) or "Inventory khali hai."
+            body = "\n".join(lines) or "Your Inventory is empty."
             await _safe_edit(query, f"🎒 {stylize_ego('Inventory')}\n\n{body}", reply_markup=game_center_kb(uid))
         elif act == "garage":
             acc = await self.game.get_or_create_account(uid, query.from_user.first_name or "")
@@ -1429,7 +1487,7 @@ class OliviaHandlers:
             for k, v in vault.items():
                 it = await self.game.get_catalog_item(k)
                 lines.append(f"• {(it['name'] if it else k)} (`{k}`) — x{v}")
-            body = "\n".join(lines) or "Gift Vault khali hai."
+            body = "\n".join(lines) or "Your Gift Vault is empty."
             await _safe_edit(query, f"🎁 {stylize_ego('Gift Vault')}\n\n{body}", reply_markup=game_center_kb(uid))
         elif act == "bounty":
             cnt = await self.mongo.db.bounties.count_documents({"status": "active"})
@@ -1441,7 +1499,22 @@ class OliviaHandlers:
                 reply_markup=game_center_kb(uid),
             )
         elif act == "rank":
-            await _safe_edit(query, await self._ranking_text(arg or "wealth", viewer_id=uid), reply_markup=ranking_kb(uid))
+            txt, top_info = await self._ranking_with_top(arg or "wealth", viewer_id=uid)
+            kb = ranking_kb(uid)
+            if top_info and query.message and getattr(query.message, "photo", None):
+                card_bytes = await render_leaderboard_card(context.bot, self.mongo, top_info[0], top_info[1])
+                if card_bytes:
+                    try:
+                        buf = io.BytesIO(card_bytes)
+                        buf.name = "leaderboard.jpg"
+                        await query.edit_message_media(
+                            media=InputMediaPhoto(media=buf, caption=txt, parse_mode=ParseMode.HTML),
+                            reply_markup=kb,
+                        )
+                        return
+                    except Exception:
+                        pass
+            await _safe_edit(query, txt, reply_markup=kb, parse_mode=ParseMode.HTML)
         elif act == "help":
             quiz_on = True
             if is_group and query.message:
@@ -1457,19 +1530,19 @@ class OliviaHandlers:
                 except Exception:
                     allowed = False
             if not allowed:
-                await query.answer("Sirf group admins Auto-Quiz ON/OFF kar sakte hain!", show_alert=True)
+                await query.answer("Only group admins can toggle Auto-Quiz.", show_alert=True)
                 return
             grp = await self._ensure_group(query.message.chat)
             new_val = not bool(grp.get("auto_quiz_enabled", True))
             await self.mongo.db.groups.update_one({"chat_id": chat_id}, {"$set": {"auto_quiz_enabled": new_val}})
-            await query.answer(f"🎌 Auto-Quiz {'ON' if new_val else 'OFF'} ho gaya!", show_alert=False)
+            await query.answer(f"🎌 Auto-Quiz turned {'ON' if new_val else 'OFF'}", show_alert=False)
             await _safe_edit(query, self._help_text("chat"), reply_markup=help_kb(uid, is_group=True, auto_quiz_on=new_val))
         elif act == "marry_acc" and arg.isdigit():
             proposer_id = int(arg)
             p_doc = await self.mongo.db.users.find_one({"user_id": proposer_id}) or {}
             t_doc = await self._ensure_user(query.from_user)
             if p_doc.get("partner_id") or t_doc.get("partner_id"):
-                await _safe_edit(query, "💔 Kisi ek ki shaadi pehle hi ho chuki hai!")
+                await _safe_edit(query, "💔 One of the users is already married.")
                 return
             p_name = p_doc.get("first_name") or f"User {proposer_id}"
             t_name = query.from_user.first_name or f"User {uid}"
@@ -1489,8 +1562,8 @@ class OliviaHandlers:
             await _safe_edit(
                 query,
                 f"🎉 𝐌ᴀʀʀɪᴀɢᴇ 𝐀ᴄᴄᴇᴘᴛᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪 🎉\n\n"
-                f"💍 Mubarak ho! {tag_a} aur {tag_b} ab officially married couple hain! ❤️✨\n"
-                "Dono hamesha khush raho! 🥂",
+                f"💍 Congratulations! {tag_a} and {tag_b} are now officially married! ❤️✨\n"
+                "Wishing you both endless happiness! 🥂",
                 parse_mode=ParseMode.HTML,
             )
         elif act == "marry_rej" and arg.isdigit():
@@ -1502,7 +1575,7 @@ class OliviaHandlers:
             tag_b = f'<a href="tg://user?id={uid}">{html.escape(t_name)}</a>'
             await _safe_edit(
                 query,
-                f"💔 𝐏ʀᴏᴘᴏsᴀʟ 𝐑ᴇᴊᴇᴄᴛᴇᴅ\n\n{tag_b} ne {tag_a} ka shaadi ka proposal reject kar diya! Dil chhota mat kar yaar! 😂",
+                f"💔 𝐏ʀᴏᴘᴏsᴀʟ 𝐃ᴇᴄʟɪɴᴇᴅ\n\n{tag_b} declined {tag_a}'s marriage proposal.",
                 parse_mode=ParseMode.HTML,
             )
         elif act == "owner":
@@ -1548,8 +1621,8 @@ class OliviaHandlers:
             await _safe_edit(
                 query,
                 "🎭 𝐀ᴅᴅ 𝐒ᴛɪᴄᴋᴇʀ 𝐏ᴀᴄᴋ\n\n"
-                "Ab seedha us pack ka koi bhi **ek Sticker** bhej de (ya pack ka name/link bhej de) — Olivia poora pack dekh kar smartly yaad kar legi!\n"
-                "(Cancel karne ke liye /owner dabao.)",
+                "Send any **single Sticker** from that pack (or its pack name/link) — Olivia will scan and learn the pack automatically.\n"
+                "(Tap /owner to cancel.)",
                 reply_markup=owner_stickers_kb(uid, al),
             )
         elif act == "os_autolearn":
@@ -1565,7 +1638,7 @@ class OliviaHandlers:
             self._pending_media_slot[uid] = arg
             await _safe_edit(
                 query,
-                f"🖼 `{arg}` select ho gaya!\n\nAb seedha koi bhi Photo, GIF, Video ya Image URL is chat mein bhej de — turant save ho jayega.\n(Cancel karne ke liye /owner dabao.)",
+                f"🖼 Selected `{arg}`.\n\nSend any Photo, GIF, Video, or Image URL in this chat to save it immediately.\n(Tap /owner to cancel.)",
                 reply_markup=owner_media_kb(uid, await self.mongo.get_all_media_slots()),
             )
         elif act == "om_reset_all":
@@ -2192,7 +2265,7 @@ class OliviaHandlers:
                 slot = self._pending_media_slot.pop(user.id)
                 mtype = "animation" if text.lower().endswith(".gif") else "photo"
                 await self.mongo.set_media_slot(slot, text, mtype)
-                await msg.reply_text(f"✅ `{slot}` URL banner live update ho gaya!")
+                await msg.reply_text(f"✅ `{slot}` banner URL updated live.")
                 return
 
         if await self._handle_natural_moderation(update, context, text):
@@ -2251,7 +2324,7 @@ class OliviaHandlers:
         if self._is_owner(user.id) and user.id in self._pending_media_slot:
             slot = self._pending_media_slot.pop(user.id)
             await self.mongo.set_media_slot(slot, msg.photo[-1].file_id, "photo")
-            await msg.reply_text(f"✅ `{slot}` banner photo live update ho gaya!")
+            await msg.reply_text(f"✅ `{slot}` banner photo updated live.")
             return
 
         # Dedupe multi-photo albums so Olivia gives 1 natural reaction per album instead of spamming
