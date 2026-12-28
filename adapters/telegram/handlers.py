@@ -159,6 +159,8 @@ class OliviaHandlers:
         self.anti_repeat = anti_repeat
         self.settings = settings
         self.game = GameService(mongo.db)
+        self.heist = HeistManager()
+        self.tg_logger = None
         self.stickers = StickerBrain(mongo.db, router)
         self.maintenance = False
         self.bot_username = settings.telegram_bot_username.lstrip("@")
