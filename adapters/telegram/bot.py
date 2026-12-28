@@ -13,6 +13,7 @@ from telegram.ext import (
 )
 
 from adapters.telegram.dedupe import UpdateDeduplicator
+from adapters.telegram.arcade_handlers import ArcadeHandlers
 from adapters.telegram.extra_handlers import ExtraHandlers
 from adapters.telegram.handlers import OliviaHandlers
 from adapters.telegram.mod_handlers import ModHandlers
@@ -88,6 +89,8 @@ def main() -> None:
     )
     handlers.tg_logger = tg_logger
     extra = ExtraHandlers(mongo=mongo, settings=settings, router=router)
+    arcade = ArcadeHandlers(mongo=mongo, settings=settings, router=router)
+    handlers.arcade = arcade
     mod = ModHandlers(mongo=mongo, settings=settings, started_at=handlers._started_at)
 
     async def _status_snapshot() -> dict:
@@ -286,7 +289,16 @@ def main() -> None:
     app.add_handler(CommandHandler("addadmin", extra.cmd_addadmin))
     app.add_handler(CommandHandler("deladmin", extra.cmd_deladmin))
 
+    # OLIVIA Arcade signature games
+    app.add_handler(CommandHandler("games", arcade.cmd_games))
+    app.add_handler(CommandHandler("undercover", arcade.cmd_undercover))
+    app.add_handler(CommandHandler("battle", arcade.cmd_battle))
+    app.add_handler(CommandHandler("kbc", arcade.cmd_kbc))
+    app.add_handler(CommandHandler("wordseek", arcade.cmd_wordseek))
+    app.add_handler(CommandHandler("ws", arcade.cmd_wordseek))
+    app.add_handler(CommandHandler("redlight", arcade.cmd_redlight))
     # Callbacks, group welcome & full multimodal handlers
+    app.add_handler(CallbackQueryHandler(arcade.handle_callback, pattern=r"^arc:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_callback))
     app.add_handler(ChatMemberHandler(handlers.handle_bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.PHOTO, handlers.handle_photo))
