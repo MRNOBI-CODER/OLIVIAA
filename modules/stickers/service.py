@@ -37,12 +37,14 @@ def _is_unsafe_sticker(desc: str, emoji: str = "", set_name: str = "") -> bool:
 logger = logging.getLogger(__name__)
 
 STICKER_DESCRIBE_PROMPT = (
-    "Look at this Telegram sticker carefully. First check if it contains ANY abusive slang/gaali (Hindi or English), "
-    "vulgar gesture, sexual/18+/NSFW content, nudity, hate speech, or offensive text. "
-    "If YES, reply with ONLY the single word: UNSAFE. "
-    "Otherwise, in ONE short plain English/Hinglish sentence (max 18 words), "
-    "describe the exact expression/meme/text shown and the exact chat situation where a girl would send it. "
-    "Example: 'Girl rolling eyes sarcastically — send when someone says something dumb or overdramatic.'"
+    "Look at this Telegram sticker carefully like a 21-year-old Indian college girl curating her personal sticker collection. "
+    "First check if it contains ANY abusive slang/gaali (Hindi or English), vulgar gesture, sexual/18+/NSFW content, nudity, hate speech, or offensive text — "
+    "if YES, reply with ONLY the single word: UNSAFE. "
+    "Otherwise decide if it is genuinely worth saving (cute, aesthetic, funny meme, relatable expression, chibi/cat/bear/anime reaction a real girl would actually reuse) "
+    "OR junk (boring, ugly, promotional/channel ad, random watermark/text spam, low-effort, awkward). "
+    "Start your reply with '[SAVE] ' if worth saving, or '[SKIP] ' if not worth saving, followed by ONE short sentence (max 18 words) "
+    "describing the expression and when a girl would send it. "
+    "Example: '[SAVE] Cute cat rolling eyes sarcastically — send when someone says something dumb or overdramatic.'"
 )
 
 STICKER_PICK_PROMPT = (
@@ -160,6 +162,18 @@ class StickerBrain:
         if _is_unsafe_sticker(desc, emoji=emoji, set_name=set_name):
             logger.info("Blocked unsafe/vulgar/18+ sticker from learning: set=%s emoji=%s", set_name, emoji)
             return False
+
+        # Selective real-girl taste on auto-learn: only save genuinely cute/funny/expressive stickers!
+        upper_desc = desc.upper().lstrip()
+        if source == "auto":
+            if upper_desc.startswith("[SKIP]") or desc.startswith("Sticker with emoji "):
+                logger.info("Skipped non-girl-taste/low-quality sticker on auto-learn: set=%s", set_name)
+                return False
+        for prefix in ("[SAVE]", "[SKIP]"):
+            if desc.upper().lstrip().startswith(prefix):
+                desc = desc.lstrip()[len(prefix):].strip()
+                break
+
         await self.db.stickers_bank.insert_one({
             "file_unique_id": uid,
             "file_id": sticker_obj.file_id,
