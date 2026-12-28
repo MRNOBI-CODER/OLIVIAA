@@ -33,6 +33,7 @@ from adapters.telegram.ui.keyboards import (
     memory_kb,
     owner_controls_kb,
     owner_kb,
+    owner_logger_kb,
     owner_media_kb,
     owner_stickers_kb,
     profile_kb,
@@ -165,6 +166,7 @@ class OliviaHandlers:
         # Owner interactive states
         self._pending_media_slot: dict[int, str] = {}
         self._pending_pack_add: set[int] = set()
+        self._pending_logger_id: set[int] = set()
         self._msg_since_mem: dict[tuple[int, int], int] = {}
         self._claimed_group_quizzes: set[tuple[int, int]] = set()
         self._quiz_attempted_users: dict[tuple[int, int], set[int]] = {}
@@ -173,6 +175,11 @@ class OliviaHandlers:
         self._pending_mod_action: dict[tuple[int, int], dict] = {}
         self._global_chat_cache: tuple[bool, float] = (True, 0.0)
         self._seen_media_groups: dict[str, float] = {}
+
+    def _sync_logger_media(self, slot: str, file_id: str = "", media_type: str = "photo") -> None:
+        tg_log = getattr(self, "tg_logger", None)
+        if slot == "logger_media" and tg_log is not None:
+            tg_log.set_media(file_id, media_type)
 
     def _is_owner(self, user_id: int) -> bool:
         return user_id in self.settings.owner_id_set
@@ -305,6 +312,18 @@ class OliviaHandlers:
         )
 
     async def _owner_text(self, tab: str = "home") -> str:
+        if tab == "logger":
+            cur_id = await self.mongo.get_logger_chat_id(default=self.settings.log_group_id)
+            pic_slot = await self.mongo.get_media_slot("logger_media")
+            id_line = f"`{cur_id}` (✅ Active)" if cur_id else "⚪ Not Set (Disabled)"
+            pic_line = f"✅ Set ({pic_slot.get('media_type', 'photo')})" if pic_slot else "⚪ Default (Text Only)"
+            return (
+                "📡 𝐎ᴡɴᴇʀ 𝐋ᴏɢɢᴇʀ 𝐒ᴇᴛᴜᴘ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n"
+                f"• Logger Chat ID: {id_line}\n"
+                f"• Logger Pic: {pic_line}\n\n"
+                "Use the buttons below to set or update your Logger Group/Channel ID and custom Logger Pic live (no restart needed).\n"
+                "Tip: Make sure the bot is added as an Admin in your Logger Group/Channel."
+            )
         if tab == "media":
             slots = await self.mongo.get_all_media_slots()
             lines = [f"• {s}: {'✅ Set' if slots.get(s) else '⚪ Default (Text)'}" for s in MEDIA_SLOTS]
@@ -671,6 +690,7 @@ class OliviaHandlers:
             return
         self._pending_media_slot.pop(uid, None)
         self._pending_pack_add.discard(uid)
+        self._pending_logger_id.discard(uid)
         g_voice = await self.mongo.get_feature_flag("global_voice_enabled", default=False)
         await update.message.reply_text(
             await self._owner_text("home"),
@@ -690,20 +710,24 @@ class OliviaHandlers:
         reply = msg.reply_to_message
         if reply and reply.photo:
             await self.mongo.set_media_slot(slot, reply.photo[-1].file_id, "photo")
+            self._sync_logger_media(slot, reply.photo[-1].file_id, "photo")
             await msg.reply_text(f"✅ `{slot}` banner photo updated live.")
             return
         if reply and reply.animation:
             await self.mongo.set_media_slot(slot, reply.animation.file_id, "animation")
+            self._sync_logger_media(slot, reply.animation.file_id, "animation")
             await msg.reply_text(f"✅ `{slot}` banner GIF updated live.")
             return
         if reply and reply.video:
             await self.mongo.set_media_slot(slot, reply.video.file_id, "video")
+            self._sync_logger_media(slot, reply.video.file_id, "video")
             await msg.reply_text(f"✅ `{slot}` banner video updated live.")
             return
         if len(context.args) >= 2 and context.args[1].startswith(("http://", "https://")):
             url = context.args[1].strip()
             mtype = "animation" if url.lower().endswith(".gif") else "photo"
             await self.mongo.set_media_slot(slot, url, mtype)
+            self._sync_logger_media(slot, url, mtype)
             await msg.reply_text(f"✅ `{slot}` banner URL updated live.")
             return
         self._pending_media_slot[update.effective_user.id] = slot
@@ -1112,6 +1136,7 @@ class OliviaHandlers:
         if act == "home":
             self._pending_media_slot.pop(uid, None)
             self._pending_pack_add.discard(uid)
+            self._pending_logger_id.discard(uid)
             await _safe_edit(
                 query,
                 await self._home_text(query.from_user),
@@ -1584,7 +1609,12 @@ class OliviaHandlers:
             tab = arg or "home"
             self._pending_media_slot.pop(uid, None)
             self._pending_pack_add.discard(uid)
-            if tab == "media":
+            self._pending_logger_id.discard(uid)
+            if tab == "logger":
+                cur_id = await self.mongo.get_logger_chat_id(default=self.settings.log_group_id)
+                has_pic = bool(await self.mongo.get_media_slot("logger_media"))
+                kb = owner_logger_kb(uid, has_id=bool(cur_id), has_pic=has_pic)
+            elif tab == "media":
                 kb = owner_media_kb(uid, await self.mongo.get_all_media_slots())
             elif tab == "stickers":
                 al = await self.mongo.get_feature_flag("auto_learn_stickers", default=True)
@@ -1641,15 +1671,81 @@ class OliviaHandlers:
                 f"🖼 Selected `{arg}`.\n\nSend any Photo, GIF, Video, or Image URL in this chat to save it immediately.\n(Tap /owner to cancel.)",
                 reply_markup=owner_media_kb(uid, await self.mongo.get_all_media_slots()),
             )
+        elif act == "ol_set_id":
+            if not self._is_owner(uid):
+                return
+            self._pending_media_slot.pop(uid, None)
+            self._pending_pack_add.discard(uid)
+            self._pending_logger_id.add(uid)
+            cur_id = await self.mongo.get_logger_chat_id(default=self.settings.log_group_id)
+            has_pic = bool(await self.mongo.get_media_slot("logger_media"))
+            await _safe_edit(
+                query,
+                "🆔 𝐒ᴇᴛ 𝐋ᴏɢɢᴇʀ 𝐈𝐃\n\n"
+                "Send your Logger Group/Channel Chat ID in this chat (e.g. `-1001234567890`), "
+                "or forward any message from that channel/group.\n"
+                "Send `0` to disable logging, or tap /owner to cancel.",
+                reply_markup=owner_logger_kb(uid, has_id=bool(cur_id), has_pic=has_pic),
+            )
+        elif act == "ol_clr_id":
+            if not self._is_owner(uid):
+                return
+            self._pending_logger_id.discard(uid)
+            await self.mongo.reset_logger_chat_id()
+            if getattr(self, "tg_logger", None):
+                self.tg_logger.set_target(0)
+            has_pic = bool(await self.mongo.get_media_slot("logger_media"))
+            await _safe_edit(
+                query,
+                "🚫 Logger disabled.\n\n" + await self._owner_text("logger"),
+                reply_markup=owner_logger_kb(uid, has_id=False, has_pic=has_pic),
+            )
+        elif act == "ol_clr_pic":
+            if not self._is_owner(uid):
+                return
+            await self.mongo.reset_media_slot("logger_media")
+            self._sync_logger_media("logger_media", "", "photo")
+            cur_id = await self.mongo.get_logger_chat_id(default=self.settings.log_group_id)
+            await _safe_edit(
+                query,
+                "🗑 Logger Pic removed (using Text-only logs now).\n\n" + await self._owner_text("logger"),
+                reply_markup=owner_logger_kb(uid, has_id=bool(cur_id), has_pic=False),
+            )
+        elif act == "ol_test":
+            if not self._is_owner(uid):
+                return
+            cur_id = await self.mongo.get_logger_chat_id(default=self.settings.log_group_id)
+            has_pic = bool(await self.mongo.get_media_slot("logger_media"))
+            tg_log = getattr(self, "tg_logger", None)
+            if not cur_id or tg_log is None:
+                await query.answer("Set a Logger ID first!", show_alert=True)
+                return
+            tg_log.set_target(cur_id)
+            ok = await tg_log.send_raw(
+                context.bot,
+                "<b>🧪 OLIVIA Logger Test — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪</b>\n"
+                f"Chat ID: <code>{cur_id}</code>\n"
+                "Status: ✅ Live & Connected!",
+            )
+            await query.answer(
+                "✅ Test log sent to your Logger chat!" if ok else "❌ Failed! Make sure bot is Admin in that group/channel.",
+                show_alert=True,
+            )
+            await _safe_edit(
+                query,
+                await self._owner_text("logger"),
+                reply_markup=owner_logger_kb(uid, has_id=bool(cur_id), has_pic=has_pic),
+            )
         elif act == "om_reset_all":
             if not self._is_owner(uid):
                 return
             for s in MEDIA_SLOTS:
                 await self.mongo.reset_media_slot(s)
+            self._sync_logger_media("logger_media", "", "photo")
             self._pending_media_slot.pop(uid, None)
             await _safe_edit(
                 query,
-                "🗑 Saare custom banners reset ho gaye!\n\n" + await self._owner_text("media"),
+                "🗑 All custom banners have been reset.\n\n" + await self._owner_text("media"),
                 reply_markup=owner_media_kb(uid, {}),
             )
         elif act == "admin":
@@ -2259,12 +2355,39 @@ class OliviaHandlers:
                 await wait.edit_text(f"❌ Pack import fail hua: {str(exc)[:140]}")
             return
 
+        # Owner interactive Logger ID input (numeric ID or forwarded group/channel message)
+        if self._is_owner(user.id) and user.id in self._pending_logger_id:
+            parsed_id: int | None = None
+            clean_txt = text.strip()
+            if clean_txt.lstrip("-").isdigit():
+                parsed_id = int(clean_txt)
+            else:
+                fwd_origin = getattr(msg, "forward_origin", None)
+                fwd_chat = getattr(fwd_origin, "chat", None) if fwd_origin else None
+                if fwd_chat and getattr(fwd_chat, "id", None):
+                    parsed_id = int(fwd_chat.id)
+            if parsed_id is not None:
+                self._pending_logger_id.discard(user.id)
+                await self.mongo.set_logger_chat_id(parsed_id)
+                if getattr(self, "tg_logger", None):
+                    self.tg_logger.set_target(parsed_id)
+                has_pic = bool(await self.mongo.get_media_slot("logger_media"))
+                status = f"✅ Logger Chat ID updated live to `{parsed_id}`!" if parsed_id else "🚫 Logger disabled (`0`)."
+                await msg.reply_text(
+                    status,
+                    reply_markup=owner_logger_kb(user.id, has_id=bool(parsed_id), has_pic=has_pic),
+                )
+                return
+            await msg.reply_text("❌ Invalid Chat ID. Send a numeric ID like `-1001234567890` (or `0` to disable), or tap /owner to cancel.")
+            return
+
         # Owner interactive URL upload for pending media slot
         if self._is_owner(user.id) and user.id in self._pending_media_slot:
             if text.startswith(("http://", "https://")):
                 slot = self._pending_media_slot.pop(user.id)
                 mtype = "animation" if text.lower().endswith(".gif") else "photo"
                 await self.mongo.set_media_slot(slot, text, mtype)
+                self._sync_logger_media(slot, text, mtype)
                 await msg.reply_text(f"✅ `{slot}` banner URL updated live.")
                 return
 
@@ -2324,6 +2447,7 @@ class OliviaHandlers:
         if self._is_owner(user.id) and user.id in self._pending_media_slot:
             slot = self._pending_media_slot.pop(user.id)
             await self.mongo.set_media_slot(slot, msg.photo[-1].file_id, "photo")
+            self._sync_logger_media(slot, msg.photo[-1].file_id, "photo")
             await msg.reply_text(f"✅ `{slot}` banner photo updated live.")
             return
 
@@ -2367,7 +2491,8 @@ class OliviaHandlers:
             slot = self._pending_media_slot.pop(user.id)
             mtype = "animation" if msg.animation else "video"
             await self.mongo.set_media_slot(slot, media_obj.file_id, mtype)
-            await msg.reply_text(f"✅ `{slot}` banner ({mtype}) live update ho gaya!")
+            self._sync_logger_media(slot, media_obj.file_id, mtype)
+            await msg.reply_text(f"✅ `{slot}` banner ({mtype}) updated live.")
             return
 
         if msg.media_group_id:
