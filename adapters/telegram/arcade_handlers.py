@@ -25,10 +25,10 @@ from telegram.ext import ContextTypes
 
 from adapters.telegram.ui.card_maker import mention_html
 from adapters.telegram.ui.keyboards import _btn, game_center_kb
-from adapters.telegram.ui.theme import stylize_ego
+from adapters.telegram.ui.typography import stylize_ego
 from config.settings import Settings
 from core.ai_router import AIRouter
-from db.mongo import MongoStore
+from db.mongo import MongoManager
 from modules.game.arcade import (
     KBC_LADDER_CENTS,
     LUDO_TRACK_LEN,
@@ -49,7 +49,8 @@ from modules.game.arcade import (
     fmt_uno_card,
     uno_card_code,
 )
-from modules.game.service import GameService, fmt_cents
+from modules.game.service import GameService
+from adapters.telegram.ui.typography import fmt_cents
 
 logger = logging.getLogger("olivia.arcade")
 
@@ -61,11 +62,11 @@ LOBBY_TIMEOUT_SECONDS = 60
 
 
 class ArcadeHandlers:
-    def __init__(self, mongo: MongoStore, settings: Settings, router: AIRouter) -> None:
+    def __init__(self, mongo: MongoManager, settings: Settings, router: AIRouter) -> None:
         self.mongo = mongo
         self.settings = settings
         self.router = router
-        self.game = GameService(mongo)
+        self.game = GameService(mongo.db)
 
         self.undercover = UndercoverManager()
         self.battle = RoastBattleManager()
