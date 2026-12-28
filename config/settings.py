@@ -1,27 +1,73 @@
+from dataclasses import dataclass, fields
 from functools import lru_cache
+import os
+from pathlib import Path
 from typing import Literal
-
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 def _parse_id_list(raw: str) -> set[int]:
     result: set[int] = set()
-    for part in raw.split(","):
+    for part in str(raw or "").split(","):
         cleaned = part.strip()
-        if cleaned.isdigit():
+        if cleaned.lstrip("-").isdigit():
             result.add(int(cleaned))
     return result
 
 
 def _parse_str_list(raw: str) -> list[str]:
-    return [part.strip() for part in raw.split(",") if part.strip()]
+    return [part.strip() for part in str(raw or "").split(",") if part.strip()]
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+def _load_dotenv_file(path: str = ".env") -> dict[str, str]:
+    env_map: dict[str, str] = {}
+    p = Path(path)
+    if not p.is_file():
+        return env_map
+    try:
+        for raw_line in p.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key:
+                env_map[key.upper()] = val
+    except Exception:
+        pass
+    return env_map
 
-    telegram_bot_token: str = Field(..., min_length=10)
+
+def _to_bool(val: object, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in {"1", "true", "yes", "on"}:
+        return True
+    if s in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _to_int(val: object, default: int) -> int:
+    try:
+        return int(str(val).strip())
+    except Exception:
+        return default
+
+
+def _to_float(val: object, default: float) -> float:
+    try:
+        return float(str(val).strip())
+    except Exception:
+        return default
+
+
+@dataclass
+class Settings:
+    telegram_bot_token: str = ""
     telegram_bot_username: str = ""
     bot_mode: Literal["polling", "webhook"] = "polling"
     webhook_url: str = ""
@@ -38,31 +84,61 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_api_keys: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.8-flash"
 
     groq_api_key: str = ""
     groq_api_keys: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
 
     openrouter_api_key: str = ""
-    openrouter_model: str = "meta-llama/llama-3.3-70b-instruct:free"
+    openrouter_model: str = "openrouter/free"
 
     # Optional ElevenLabs for ultra-natural human voice (edge-tts used as free fallback)
     elevenlabs_api_key: str = ""
     elevenlabs_voice_id: str = ""
-    voice_name: str = "hi-IN-SwaraNeural"
+    voice_name: str = "en-IN-NeerjaNeural"
 
-    ai_timeout_seconds: float = 30.0
+    ai_timeout_seconds: float = 15.0
     enable_web_search: bool = True
 
     worker_id: str = "olivia-main-1"
     lease_ttl_seconds: int = 60
     force_lease_takeover: bool = True
 
-    group_join_probability: float = Field(default=0.35, ge=0.0, le=1.0)
-    group_min_gap_seconds: int = Field(default=12, ge=3)
-    group_max_msgs_per_10min: int = Field(default=18, ge=1)
-    group_silence_minutes: int = Field(default=60, ge=10)
+    group_join_probability: float = 0.35
+    group_min_gap_seconds: int = 12
+    group_max_msgs_per_10min: int = 18
+    group_silence_minutes: int = 60
+
+    @classmethod
+    def from_env(cls, env_file: str = ".env") -> "Settings":
+        dotenv_vals = _load_dotenv_file(env_file)
+        os_vals = {k.upper(): v for k, v in os.environ.items()}
+        merged = {**dotenv_vals, **os_vals}
+
+        kwargs: dict[str, object] = {}
+        for f in fields(cls):
+            raw = merged.get(f.name.upper())
+            if raw is None or raw == "":
+                continue
+            default_val = f.default
+            if isinstance(default_val, bool):
+                kwargs[f.name] = _to_bool(raw, default_val)
+            elif isinstance(default_val, int):
+                kwargs[f.name] = _to_int(raw, default_val)
+            elif isinstance(default_val, float):
+                kwargs[f.name] = _to_float(raw, default_val)
+            else:
+                kwargs[f.name] = str(raw).strip()
+
+        instance = cls(**kwargs)
+        if len(instance.telegram_bot_token.strip()) < 10:
+            raise ValueError("TELEGRAM_BOT_TOKEN is missing or too short (min 10 chars).")
+        instance.group_join_probability = max(0.0, min(1.0, float(instance.group_join_probability)))
+        instance.group_min_gap_seconds = max(3, int(instance.group_min_gap_seconds))
+        instance.group_max_msgs_per_10min = max(1, int(instance.group_max_msgs_per_10min))
+        instance.group_silence_minutes = max(10, int(instance.group_silence_minutes))
+        return instance
 
     @property
     def owner_id_set(self) -> set[int]:
@@ -89,4 +165,4 @@ class Settings(BaseSettings):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    return Settings()
+    return Settings.from_env()
