@@ -50,7 +50,7 @@ AUTO_WANTED_MIN_CENTS = 100000     # $1,000.00
 AUTO_WANTED_MAX_CENTS = 500000     # $5,000.00
 
 WORK_SCENARIOS = [
-    "Patna cafe mein part-time shift ki aur tips mili",
+    "Completed a part-time cafe shift and earned generous tips",
     "College notes bech kar solid kamai hui",
     "Freelance Telegram bot bug fix kiya",
     "Moot court competition mein prize jeeta",
@@ -60,11 +60,11 @@ WORK_SCENARIOS = [
 FUNNY_BANK_TERMS = (
     "🏦 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪 𝐁ᴀɴᴋ — 𝐀ᴄᴄᴏᴜɴᴛ 𝐎ᴘᴇɴɪɴɢ 𝐅ᴏʀᴍ\n\n"
     "📜 𝐓ᴇʀᴍs & 𝐂ᴏɴᴅɪᴛɪᴏɴs (Dhyan Se Padh Le 🤣):\n"
-    "1. Account bilkul FREE khulta hai — koi bribe nahi lagegi.\n"
-    "2. Bank mein rakha paisa 100% SAFE hai — chor toh kya, Batman bhi nahi loot sakta (chahe Shield ho ya na ho!).\n"
-    "3. Wallet ka paisa bina Shield ke rob ho sakta hai — uski guarantee Bank nahi lega!\n"
-    "4. $5,000 tak Bank locker 100% FREE hai. $5,000 se upar ameer banne par $199/month VIP locker maintenance charge katega.\n"
-    "5. Account kholne ke baad rona-dhona strictly mana hai. 😎\n\n"
+    "1. Account opening is 100% FREE — zero hidden fees.\n"
+    "2. Funds stored in the Bank are 100% SAFE from robberies, even without a Shield.\n"
+    "3. Cash kept in your Wallet can be robbed unless protected by a Shield.\n"
+    "4. Bank Vault storage up to $5,000 is FREE. Balances above $5,000 incur a $199/month VIP vault fee.\n"
+    "5. All transactions are final once confirmed. 🏦\n\n"
     "✍️ 𝒮𝒾𝑔𝓃𝑒𝒹 & 𝒜𝓅𝓅𝓇𝑜𝓋𝑒𝒹 𝒷𝓎:\n"
     "𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪 | @EGOxCORE"
 )
@@ -153,7 +153,7 @@ class GameService:
         cat_map = {"bike": "bikes", "bikes": "bikes", "car": "cars", "cars": "cars", "gift": "gifts", "gifts": "gifts", "item": "gifts", "protection": "protection"}
         norm_cat = cat_map.get(category.lower().strip())
         if not norm_cat:
-            return False, "Category sirf `bikes`, `cars`, `gifts`, ya `protection` ho sakti hai.", ""
+            return False, "Invalid category. Allowed: `bikes`, `cars`, `gifts`, or `protection`.", ""
         if price_cents <= 0:
             return False, "Price positive honi chahiye.", ""
         await self.ensure_catalog_seeded()
@@ -178,13 +178,13 @@ class GameService:
             },
             upsert=True,
         )
-        return True, f"✅ `{name}` ({norm_cat}) — ${price_cents / 100:,.2f} Shop mein add ho gaya! ID: `{item_id}`", item_id
+        return True, f"✅ `{name}` ({norm_cat}) — ${price_cents / 100:,.2f} added to Shop. ID: `{item_id}`", item_id
 
     async def delete_catalog_item(self, item_id: str) -> tuple[bool, str]:
         await self.ensure_catalog_seeded()
         res = await self.db.shop_catalog.delete_one({"item_id": item_id})
         if res.deleted_count == 0:
-            return False, f"Item `{item_id}` shop mein nahi mila."
+            return False, f"Item `{item_id}` was not found in the Shop."
         return True, f"🗑 Item `{item_id}` shop se hata diya!"
 
     async def set_catalog_item_media(self, item_id: str, file_id: str, media_type: str = "photo") -> tuple[bool, str]:
@@ -194,8 +194,8 @@ class GameService:
             {"$set": {"media_file_id": file_id, "media_type": media_type, "updated_at": datetime.now(timezone.utc)}},
         )
         if res.matched_count == 0:
-            return False, f"Item `{item_id}` nahi mila."
-        return True, f"🖼 `{item_id}` ka custom {media_type} live update ho gaya!"
+            return False, f"Item `{item_id}` not found."
+        return True, f"🖼 Custom {media_type} for `{item_id}` updated live."
 
     # ---------- Accounts & Safe Bank ----------
 
@@ -264,13 +264,13 @@ class GameService:
         now = datetime.now(timezone.utc)
         acc = await self.get_or_create_account(user_id, first_name)
         if acc.get("bank_opened"):
-            return False, "Tera 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account pehle se khula hua hai!"
+            return False, "Your 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account is already active."
         await self.db.game_accounts.update_one(
             {"user_id": user_id},
             {"$set": {"bank_opened": True, "bank_opened_at": now, "last_bank_fee_at": now}},
         )
         await self._log_tx(user_id, "bank_open", 0, "Opened 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account")
-        return True, "🎉 Mubarak ho! Tera 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account FREE mein open ho gaya! Ab tera paisa yahan 100% safe hai."
+        return True, "🎉 Congratulations! Your 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account is now open for FREE. Your vault funds are 100% secure."
 
     async def _log_tx(self, user_id: int, kind: str, amount_cents: int, note: str) -> None:
         await self.db.game_ledger.insert_one({
@@ -345,7 +345,7 @@ class GameService:
                 rem = timedelta(hours=24) - diff
                 hrs, rem_s = divmod(int(rem.total_seconds()), 3600)
                 mins = rem_s // 60
-                return False, f"Daily bonus already claimed! Agla claim {hrs}h {mins}m baad."
+                return False, f"Daily bonus already claimed. Next claim available in {hrs}h {mins}m."
             streak = streak + 1 if diff <= timedelta(hours=48) else 1
         else:
             streak = 1
@@ -357,7 +357,7 @@ class GameService:
             {"$inc": {"wallet_cents": reward}, "$set": {"last_daily_at": now, "daily_streak": streak}},
         )
         await self._log_tx(user_id, "daily", reward, f"Daily bonus (streak {streak})")
-        return True, f"Daily Bonus! +${reward / 100:,.2f} mila (Streak: {streak}d)."
+        return True, f"Daily Bonus Claimed! +${reward / 100:,.2f} added to Wallet (Streak: {streak}d)."
 
     async def do_work(self, user_id: int, first_name: str = "") -> tuple[bool, str]:
         now = datetime.now(timezone.utc)
@@ -367,7 +367,7 @@ class GameService:
             diff = now - _utc(last)
             if diff < timedelta(minutes=WORK_COOLDOWN_MINUTES):
                 rem_m = max(1, int((timedelta(minutes=WORK_COOLDOWN_MINUTES) - diff).total_seconds() // 60))
-                return False, f"Abhi thak gaya hai — {rem_m} min baad dobara /work kar!"
+                return False, f"Cooldown active — you can use /work again in {rem_m} min."
         earned = random.randint(60, 180) * 100
         scenario = random.choice(WORK_SCENARIOS)
         await self.db.game_accounts.update_one(
@@ -390,13 +390,13 @@ class GameService:
             return False, "Amount positive hona chahiye."
         acc = await self.get_or_create_account(user_id)
         if not acc.get("bank_opened"):
-            return False, "Pehle `/bank` karke apna FREE 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account open kar!"
+            return False, "Please open your FREE 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account first using `/bank`."
         res = await self.db.game_accounts.find_one_and_update(
             {"user_id": user_id, "wallet_cents": {"$gte": amount_cents}},
             {"$inc": {"wallet_cents": -amount_cents, "bank_cents": amount_cents}},
         )
         if not res:
-            return False, "Wallet mein itna balance nahi hai."
+            return False, "Insufficient Wallet balance."
         await self._log_tx(user_id, "deposit", amount_cents, "Wallet -> Bank")
         return True, f"Deposited ${amount_cents / 100:,.2f} into Bank (100% safe!)."
 
@@ -405,20 +405,20 @@ class GameService:
             return False, "Amount positive hona chahiye."
         acc = await self.get_or_create_account(user_id)
         if not acc.get("bank_opened"):
-            return False, "Pehle `/bank` karke apna FREE 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account open kar!"
+            return False, "Please open your FREE 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ Bank account first using `/bank`."
         res = await self.db.game_accounts.find_one_and_update(
             {"user_id": user_id, "bank_cents": {"$gte": amount_cents}},
             {"$inc": {"bank_cents": -amount_cents, "wallet_cents": amount_cents}},
         )
         if not res:
-            return False, "Bank mein itna balance nahi hai."
+            return False, "Insufficient Bank balance."
         await self._log_tx(user_id, "withdraw", amount_cents, "Bank -> Wallet")
         return True, f"Withdrew ${amount_cents / 100:,.2f} to Wallet."
 
     async def give_money(self, sender_id: int, receiver_id: int, amount_cents: int) -> tuple[bool, str]:
         """Transfer Wallet money with exact 9.8% tax."""
         if sender_id == receiver_id:
-            return False, "Khud ko paise nahi bhej sakte."
+            return False, "You cannot transfer funds to yourself."
         if amount_cents <= 0:
             return False, "Amount positive hona chahiye."
         await self.get_or_create_account(sender_id)
@@ -428,7 +428,7 @@ class GameService:
             {"$inc": {"wallet_cents": -amount_cents}},
         )
         if not debited:
-            return False, "Wallet mein itna balance nahi hai (pehle Bank se withdraw kar le)."
+            return False, "Insufficient Wallet balance. Withdraw from your Bank first."
         tax = calc_rob_tax_cents(amount_cents, GIVE_TAX_BPS)
         net_received = max(1, amount_cents - tax)
         await self.db.game_accounts.update_one(
@@ -440,7 +440,7 @@ class GameService:
         return (
             True,
             f"💸 Sent ${amount_cents / 100:,.2f} to user {receiver_id}!\n"
-            f"Tax (9.8%): ${tax / 100:,.2f} | Receiver ko mila: ${net_received / 100:,.2f}",
+            f"Tax (9.8%): ${tax / 100:,.2f} | Recipient Received: ${net_received / 100:,.2f}",
         )
 
     # ---------- Combat: Exact /rob <amount> (No RNG!) & /kill (No Cooldown!) ----------
@@ -456,7 +456,7 @@ class GameService:
         """Rob exact requested amount (or full wallet if omitted). Works down to $0.01!
         NO random success rate: fails ONLY if target has Shield protection. 9.8% tax applies."""
         if attacker_id == target_id:
-            return False, "Khud ko rob nahi kar sakte.", None
+            return False, "You cannot rob yourself.", None
         now = datetime.now(timezone.utc)
         attacker = await self.get_or_create_account(attacker_id, attacker_name)
         target = await self.get_or_create_account(target_id)
@@ -464,7 +464,7 @@ class GameService:
         if attacker.get("is_dead"):
             return False, "Pehle /revive kar le!", None
         if is_protected(target, now):
-            return False, "🛡 Rob FAIL! Target abhi Shield protection mein hai.", None
+            return False, "🛡 Robbery Failed! Target is currently protected by an active Shield.", None
 
         last_rob = attacker.get("last_rob_at")
         if isinstance(last_rob, datetime):
@@ -487,7 +487,7 @@ class GameService:
             {"$inc": {"wallet_cents": -steal_raw}},
         )
         if not debited:
-            return False, "Target ka balance change ho gaya, dobara try kar.", None
+            return False, "Target balance changed during transaction. Please try again.", None
 
         await self.db.game_accounts.update_one(
             {"user_id": attacker_id},
@@ -499,10 +499,10 @@ class GameService:
         wanted_prize = await self._claim_auto_wanted_if_active(attacker_id, target_id)
         wanted_event = await self._check_and_promote_auto_wanted(attacker_id)
 
-        extra = f"\n🚨 AUTO WANTED CLAIMED! +${wanted_prize / 100:,.2f} extra mila!" if wanted_prize > 0 else ""
+        extra = f"\n🚨 AUTO-WANTED BOUNTY CLAIMED! +${wanted_prize / 100:,.2f} bonus!" if wanted_prize > 0 else ""
         return (
             True,
-            f"💸 Robbed ${steal_raw / 100:,.2f}!\nTax (9.8%): ${tax / 100:,.2f} | Net mila: ${net_gain / 100:,.2f}.{extra}",
+            f"💸 Robbed ${steal_raw / 100:,.2f}!\nTax (9.8%): ${tax / 100:,.2f} | Net Gain: ${net_gain / 100:,.2f}.{extra}",
             wanted_event,
         )
 
@@ -515,7 +515,7 @@ class GameService:
         """Kill with ZERO cooldown! Fails ONLY if target has Shield.
         1st kill: $100-$200 random; 2nd: $200; 3rd: $250; 4th: $300; 5th+: $350 cap."""
         if killer_id == target_id:
-            return False, "Khud ko kill nahi kar sakte.", None
+            return False, "You cannot target yourself.", None
         now = datetime.now(timezone.utc)
         killer = await self.get_or_create_account(killer_id, killer_name)
         target = await self.get_or_create_account(target_id)
@@ -523,9 +523,9 @@ class GameService:
         if killer.get("is_dead"):
             return False, "Pehle /revive kar le!", None
         if target.get("is_dead"):
-            return False, "Target pehle se down hai.", None
+            return False, "Target is already down.", None
         if is_protected(target, now):
-            return False, "🛡 Kill FAIL! Target abhi Shield protection mein hai.", None
+            return False, "🛡 Attack Failed! Target is protected by an active Shield.", None
 
         new_streak = int(killer.get("kill_streak", 0)) + 1
         reward = calc_kill_reward_cents(new_streak)
@@ -575,9 +575,9 @@ class GameService:
 
     async def create_bounty(self, creator_id: int, target_id: int, amount_cents: int) -> tuple[bool, str]:
         if creator_id == target_id:
-            return False, "Khud pe bounty nahi laga sakte."
+            return False, "You cannot place a bounty on yourself."
         if amount_cents < BOUNTY_MIN_CENTS:
-            return False, f"Minimum bounty ${BOUNTY_MIN_CENTS / 100:,.2f} hai!"
+            return False, f"Minimum bounty amount is ${BOUNTY_MIN_CENTS / 100:,.2f}."
         await self.get_or_create_account(creator_id)
         await self.get_or_create_account(target_id)
         debited = await self.db.game_accounts.find_one_and_update(
@@ -585,7 +585,7 @@ class GameService:
             {"$inc": {"wallet_cents": -amount_cents}},
         )
         if not debited:
-            return False, "Tere Wallet mein itna paisa nahi hai! (Bounty Wallet se kat'ti hai — Bank se withdraw kar le.)"
+            return False, "Insufficient Wallet funds. Bounties are deducted from your Wallet — withdraw from Bank first."
         now = datetime.now(timezone.utc)
         await self.db.bounties.insert_one({
             "creator_id": creator_id,
@@ -598,8 +598,8 @@ class GameService:
         await self._log_tx(creator_id, "bounty_set", -amount_cents, f"24h Bounty on {target_id}")
         return (
             True,
-            f"🎯 ${amount_cents / 100:,.2f} ki Bounty user {target_id} par lag gayi (24h valid)!\n"
-            "Agar 24 ghante mein koi `/kill` nahi kar paya toh paisa wapas tere Wallet mein refund ho jayega!",
+            f"🎯 Bounty of ${amount_cents / 100:,.2f} placed on user `{target_id}` (valid 24h).\n"
+            "If unclaimed after 24 hours, the full amount is refunded to your Wallet.",
         )
 
     async def refund_expired_bounties(self) -> list[dict[str, Any]]:
@@ -630,25 +630,25 @@ class GameService:
             {"$inc": {"wallet_cents": -LOTTERY_TICKET_CENTS}},
         )
         if not debited:
-            return False, f"Ticket price ${LOTTERY_TICKET_CENTS / 100:,.2f} hai — Wallet balance kam hai."
+            return False, f"Ticket price is ${LOTTERY_TICKET_CENTS / 100:,.2f} — insufficient Wallet balance."
         await self._log_tx(user_id, "lottery_buy", -LOTTERY_TICKET_CENTS, "Bought lottery ticket")
         if random.random() < 0.15:
             win = LOTTERY_TICKET_CENTS * 5
             await self.db.game_accounts.update_one({"user_id": user_id}, {"$inc": {"wallet_cents": win}})
             await self._log_tx(user_id, "lottery_win", win, "Lottery winner")
-            return True, f"🎉 JACKPOT! Jeet gaya ${win / 100:,.2f}!"
-        return True, "Ticket liya, is baar luck nahi chala. Agli baar try kar!"
+            return True, f"🎉 JACKPOT! You won ${win / 100:,.2f}!"
+        return True, "Ticket purchased — better luck next draw!"
 
     async def buy_item(self, user_id: int, item_id: str) -> tuple[bool, str, dict[str, Any] | None]:
         item = await self.get_catalog_item(item_id)
         if not item:
-            return False, "Item nahi mila.", None
+            return False, "Item not found.", None
         acc = await self.get_or_create_account(user_id)
         price = int(item["price_cents"])
         cat = item["category"]
 
         if cat in ("bikes", "cars") and len(acc.get("vehicles", [])) >= MAX_VEHICLES:
-            return False, f"Garage full hai (max {MAX_VEHICLES} bikes + cars).", item
+            return False, f"Your Garage is full (max {MAX_VEHICLES} vehicles).", item
 
         update_ops: dict[str, Any] = {}
         now = datetime.now(timezone.utc)
@@ -685,7 +685,7 @@ class GameService:
                 bank_ops,
             )
         if not res:
-            return False, f"Balance kam hai. Price: ${price / 100:,.2f}", item
+            return False, f"Insufficient balance. Price: ${price / 100:,.2f}", item
         await self._log_tx(user_id, "shop_buy", -price, f"Bought {item['name']}")
         return True, f"🎉 Purchased {item['name']} (ID: `{item_id}`) for ${price / 100:,.2f}!", item
 
@@ -695,7 +695,7 @@ class GameService:
         vehs = list(acc.get("vehicles", []))
         idx = next((i for i, v in enumerate(vehs) if v.get("id") == item_id), None)
         if idx is None:
-            return False, f"Tere Garage mein `{item_id}` nahi mila. `/garage` mein exact ID check kar."
+            return False, f"Vehicle `{item_id}` not found in your Garage. Check exact IDs via `/garage`."
         sold = vehs.pop(idx)
         item = await self.get_catalog_item(item_id)
         base_price = int(item["price_cents"]) if item else 100000
@@ -705,15 +705,15 @@ class GameService:
             {"$set": {"vehicles": vehs}, "$inc": {"wallet_cents": refund_cents}},
         )
         await self._log_tx(user_id, "vehicle_sell", refund_cents, f"Sold {sold['name']} ({item_id})")
-        return True, f"💸 {sold['name']} (ID: `{item_id}`) ${refund_cents / 100:,.2f} mein sell ho gaya! Paisa Wallet mein add ho gaya."
+        return True, f"💸 Sold {sold['name']} (ID: `{item_id}`) for ${refund_cents / 100:,.2f}. Funds credited to your Wallet."
 
     async def gift_item_or_vehicle(self, sender_id: int, target_id: int, item_id: str) -> tuple[bool, str, dict[str, Any] | None]:
         """Gift any Gift Item, Bike, OR Car from sender's Inventory or Garage to target!"""
         if sender_id == target_id:
-            return False, "Khud ko gift nahi de sakte!", None
+            return False, "You cannot gift an item to yourself.", None
         item = await self.get_catalog_item(item_id)
         if not item:
-            return False, f"Item `{item_id}` nahi mila. `/inventory` ya `/garage` mein ID dekh le.", None
+            return False, f"Item `{item_id}` not found. Check IDs via `/inventory` or `/garage`.", None
 
         cat = item["category"]
         if cat in ("bikes", "cars"):
@@ -721,10 +721,10 @@ class GameService:
             vehs = list(sender_acc.get("vehicles", []))
             idx = next((i for i, v in enumerate(vehs) if v.get("id") == item_id), None)
             if idx is None:
-                return False, f"Tere Garage mein {item['name']} nahi hai. Pehle `/shop` se kharid!", item
+                return False, f"You do not own {item['name']} in your Garage. Purchase it in `/shop` first.", item
             target_acc = await self.get_or_create_account(target_id)
             if len(target_acc.get("vehicles", [])) >= MAX_VEHICLES:
-                return False, "Target ka Garage full hai!", item
+                return False, "Recipient's Garage is full.", item
             gifted_veh = vehs.pop(idx)
             await self.db.game_accounts.update_one({"user_id": sender_id}, {"$set": {"vehicles": vehs}})
             await self.db.game_accounts.update_one(
@@ -738,13 +738,13 @@ class GameService:
             {"$inc": {f"inventory.{item_id}": -1}},
         )
         if not res:
-            return False, f"Tere Inventory mein {item['name']} nahi hai. Pehle `/shop` se kharid!", item
+            return False, f"You do not have {item['name']} in your Inventory. Purchase it in `/shop` first.", item
         await self.get_or_create_account(target_id)
         await self.db.game_accounts.update_one(
             {"user_id": target_id},
             {"$inc": {f"gift_vault.{item_id}": 1}},
         )
-        return True, f"🎁 {item['name']} user {target_id} ke Gift Vault mein bhej diya! ❤️", item
+        return True, f"🎁 Delivered {item['name']} to user `{target_id}`'s Gift Vault.", item
 
     async def get_current_auto_wanted(self) -> dict[str, Any] | None:
         return await self.db.game_accounts.find_one({"auto_wanted": True})
