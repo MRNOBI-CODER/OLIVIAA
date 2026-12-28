@@ -8,12 +8,37 @@ Color styles (Telegram Bot API 9.4, 100% free on updated Telegram clients):
 - None      -> Default neutral button (Back, Refresh, secondary tabs)
 """
 
+import inspect
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from adapters.telegram.ui.security import make_cb
 from modules.game.service import DEFAULT_CATALOG
+
+
+class _StyledButton(InlineKeyboardButton):
+    """InlineKeyboardButton subclass guaranteeing Bot API 9.4 `style` in JSON on ALL PTB versions."""
+
+    __slots__ = ("_btn_style",)
+
+    def __init__(self, text: str, *args: Any, style: str | None = None, **kwargs: Any) -> None:
+        btn_style = style if style in ("primary", "success", "danger") else None
+        if btn_style:
+            extra = dict(kwargs.get("api_kwargs") or {})
+            extra["style"] = btn_style
+            kwargs["api_kwargs"] = extra
+        super().__init__(text, *args, **kwargs)
+        object.__setattr__(self, "_btn_style", btn_style)
+
+    def to_dict(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        data = super().to_dict(*args, **kwargs)
+        if self._btn_style:
+            data["style"] = self._btn_style
+        return data
+
+
+_HAS_NATIVE_STYLE = "style" in inspect.signature(InlineKeyboardButton.__init__).parameters
 
 
 def _btn(
@@ -23,14 +48,17 @@ def _btn(
     url: str | None = None,
     style: str | None = None,
 ) -> InlineKeyboardButton:
-    """Build an InlineKeyboardButton with optional Bot API 9.4 style via api_kwargs (PTB v20/21/22+ safe)."""
+    """Build an InlineKeyboardButton with optional Bot API 9.4 color style ("primary", "success", "danger")."""
     kwargs: dict[str, Any] = {}
     if callback_data is not None:
         kwargs["callback_data"] = callback_data
     if url is not None:
         kwargs["url"] = url
     if style in ("primary", "success", "danger"):
-        kwargs["api_kwargs"] = {"style": style}
+        if _HAS_NATIVE_STYLE:
+            kwargs["style"] = style
+            return InlineKeyboardButton(text, **kwargs)
+        return _StyledButton(text, style=style, **kwargs)
     return InlineKeyboardButton(text, **kwargs)
 
 
@@ -135,10 +163,13 @@ def owner_media_kb(user_id: int, slots: dict) -> InlineKeyboardMarkup:
         ],
         [
             _slot_btn("marry_media", "𝐌ᴀʀʀʏ"),
-            _slot_btn("hug_media", "𝐇ᴜɢ"),
+            _slot_btn("divorce_media", "𝐃ɪᴠᴏʀᴄᴇ"),
         ],
         [
+            _slot_btn("hug_media", "𝐇ᴜɢ"),
             _slot_btn("kiss_media", "𝐊ɪss"),
+        ],
+        [
             _btn("🗑 𝐑ᴇsᴇᴛ 𝐀ʟʟ", callback_data=make_cb(user_id, "om_reset_all"), style="danger"),
         ],
         [_btn("◀ 𝐎ᴡɴᴇʀ 𝐏ᴀɴᴇʟ", callback_data=make_cb(user_id, "owner", "home"))],
