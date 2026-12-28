@@ -1,16 +1,19 @@
-"""OLIVIA ARCADE — Original Signature Games Engine (Ego Networks).
+"""OLIVIA ARCADE — Original Signature & Classic Games Engine (Ego Networks).
 
-Includes:
-1. Undercover Impostor (3-8 player social deduction party game)
-2. Roast Battle Arena (1v1 bet + live group vote + Olivia AI judge)
+Pure-Python, zero-load, in-memory multiplayer & solo games:
+1. Undercover Impostor (3-8 players, 60s lobby, multi-round elimination, open player controls)
+2. Roast Battle Arena (1v1 bet, live group vote + Olivia AI judge, guaranteed Draw/Cancel refunds)
 3. Olivia Hotseat — Desi KBC (10-level ladder + 3 lifelines: 50:50, Poll, Ask Olivia)
-4. WordSeek (5-letter Wordle with color feedback in chat)
-5. Crimson Red-Light Vault (high-tension step-multiplier vault dash with Cash Out)
+4. WordSeek (5-letter Wordle — Free Mode & Paid High-Stakes Challenge Mode)
+5. Crimson Red-Light Vault (6-step high-tension multiplier vault dash with Cash Out)
+6. OLIVIA UNO (2-6 players, full 108-card deck, Skip/Reverse/+2/Wild/+4, private hand peek & quick-play)
+7. OLIVIA Ludo (2-4 players, 28-tile race track, safe stars, capture & bonus roll on 6)
 """
 
 from __future__ import annotations
 
 import random
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -65,12 +68,17 @@ class UndercoverGame:
     chat_id: int
     creator_id: int
     players: dict[int, str] = field(default_factory=dict)  # uid -> name
+    alive: set[int] = field(default_factory=set)
+    eliminated: list[int] = field(default_factory=list)
     phase: str = "lobby"  # lobby | clue | vote | done
+    round_num: int = 1
     civilian_word: str = ""
     impostor_word: str = ""
     impostor_id: int = 0
     votes: dict[int, int] = field(default_factory=dict)  # voter_uid -> target_uid
     started_at: float = field(default_factory=time.monotonic)
+    lobby_seconds: int = 60
+    lobby_msg_id: int = 0
 
 
 class UndercoverManager:
@@ -87,7 +95,12 @@ class UndercoverManager:
     def create(self, chat_id: int, uid: int, name: str) -> tuple[bool, str, UndercoverGame | None]:
         if self.get(chat_id):
             return False, "An Undercover game is already running in this group!", None
-        g = UndercoverGame(chat_id=chat_id, creator_id=uid, players={uid: name or "Player"})
+        g = UndercoverGame(
+            chat_id=chat_id,
+            creator_id=uid,
+            players={uid: name or "Player"},
+            alive={uid},
+        )
         self._games[chat_id] = g
         return True, "Lobby created.", g
 
@@ -100,7 +113,21 @@ class UndercoverManager:
         if len(g.players) >= 8:
             return False, "Lobby is full (8/8 players)!", g
         g.players[uid] = name or "Player"
+        g.alive.add(uid)
         return True, "Joined!", g
+
+    def leave(self, chat_id: int, uid: int) -> tuple[bool, str, UndercoverGame | None]:
+        g = self.get(chat_id)
+        if not g or g.phase != "lobby":
+            return False, "You can only leave during the lobby phase.", None
+        if uid not in g.players:
+            return False, "You are not in this lobby.", g
+        g.players.pop(uid, None)
+        g.alive.discard(uid)
+        if not g.players:
+            self._games.pop(chat_id, None)
+            return True, "Lobby closed (no players left).", None
+        return True, "Left the lobby.", g
 
     def start(self, chat_id: int, rng: random.Random | None = None) -> tuple[bool, str, UndercoverGame | None]:
         g = self.get(chat_id)
@@ -115,6 +142,9 @@ class UndercoverManager:
         g.civilian_word = w1
         g.impostor_word = w2
         g.impostor_id = r.choice(list(g.players.keys()))
+        g.alive = set(g.players.keys())
+        g.eliminated.clear()
+        g.round_num = 1
         g.phase = "clue"
         g.votes.clear()
         return True, "Started!", g
@@ -137,20 +167,27 @@ class UndercoverManager:
         g = self.get(chat_id)
         if not g or g.phase != "vote":
             return False, "Voting is not open right now.", None
-        if voter_id not in g.players:
-            return False, "Only players in this match can vote!", g
+        if voter_id not in g.alive:
+            return False, "Only active (alive) players in this match can vote!", g
         if voter_id == target_id:
             return False, "You cannot vote for yourself!", g
-        if target_id not in g.players:
-            return False, "Invalid player selected.", g
+        if target_id not in g.alive:
+            return False, "That player is already eliminated or not in this match.", g
         g.votes[voter_id] = target_id
-        return True, f"Vote recorded for {g.players[target_id]}!", g
+        return True, f"Vote locked for {g.players[target_id]}!", g
 
-    def finish(self, chat_id: int) -> dict | None:
-        g = self._games.pop(chat_id, None)
+    def resolve_round(self, chat_id: int) -> dict | None:
+        """Tally current round votes. Supports multi-round elimination!
+
+        Returns dict with status:
+        - 'civilians_win': impostor caught & eliminated (game ended)
+        - 'impostor_win': innocent eliminated and <=2 alive (game ended)
+        - 'continue': innocent eliminated and >=3 still alive (next round starts)
+        - 'tie': tied or zero votes (next round starts, nobody eliminated)
+        """
+        g = self.get(chat_id)
         if not g:
             return None
-        g.phase = "done"
         counts: dict[int, int] = {}
         for t in g.votes.values():
             counts[t] = counts.get(t, 0) + 1
@@ -160,17 +197,62 @@ class UndercoverManager:
             top = [uid for uid, c in counts.items() if c == max_v]
             if len(top) == 1:
                 accused_id = top[0]
-        caught = accused_id == g.impostor_id and accused_id != 0
-        return {
-            "caught": caught,
+
+        base = {
             "accused_id": accused_id,
+            "accused_name": g.players.get(accused_id, "") if accused_id else "",
             "impostor_id": g.impostor_id,
             "impostor_name": g.players.get(g.impostor_id, "Player"),
             "civilian_word": g.civilian_word,
             "impostor_word": g.impostor_word,
             "players": dict(g.players),
             "counts": counts,
+            "round_num": g.round_num,
         }
+
+        if accused_id == 0:
+            g.round_num += 1
+            g.phase = "clue"
+            g.votes.clear()
+            base["status"] = "tie"
+            base["game"] = g
+            return base
+
+        if accused_id == g.impostor_id:
+            g.phase = "done"
+            self._games.pop(chat_id, None)
+            base["status"] = "civilians_win"
+            base["caught"] = True
+            return base
+
+        # Innocent player eliminated
+        g.alive.discard(accused_id)
+        g.eliminated.append(accused_id)
+        if len(g.alive) <= 2:
+            g.phase = "done"
+            self._games.pop(chat_id, None)
+            base["status"] = "impostor_win"
+            base["caught"] = False
+            return base
+
+        g.round_num += 1
+        g.phase = "clue"
+        g.votes.clear()
+        base["status"] = "continue"
+        base["game"] = g
+        return base
+
+    def finish(self, chat_id: int) -> dict | None:
+        """Backward-compatible single-shot tally helper."""
+        res = self.resolve_round(chat_id)
+        if not res:
+            return None
+        if res["status"] in ("tie", "continue"):
+            g = self._games.pop(chat_id, None)
+            if g:
+                g.phase = "done"
+            res["caught"] = False
+        return res
 
     def cancel(self, chat_id: int) -> bool:
         return self._games.pop(chat_id, None) is not None
@@ -187,6 +269,8 @@ class RoastBattle:
     opponent_name: str
     bet_cents: int
     phase: str = "invite"  # invite | active | voting | done
+    staked_a: bool = False
+    staked_b: bool = False
     lines_a: list[str] = field(default_factory=list)
     lines_b: list[str] = field(default_factory=list)
     votes: dict[int, str] = field(default_factory=dict)  # voter_uid -> "a" | "b"
@@ -365,7 +449,7 @@ class KBCManager:
         return self._sessions.pop(user_id, None)
 
 
-# ===================== 4. WORDSEEK (5-LETTER WORDLE) =====================
+# ===================== 4. WORDSEEK (FREE + PAID CHALLENGE) =====================
 
 WORDSEEK_WORDS: list[str] = [
     "APPLE", "BRAVE", "CROWN", "DREAM", "FLAME", "GHOST", "HEART", "JOKER", "KNIFE", "LIGHT",
@@ -403,9 +487,19 @@ def evaluate_wordseek(secret: str, guess: str) -> str:
 class WordSeekGame:
     chat_id: int
     secret: str
+    mode: str = "free"  # "free" | "paid"
+    owner_id: int = 0
+    owner_name: str = ""
+    bet_cents: int = 0
     guesses: list[tuple[str, str, str]] = field(default_factory=list)  # (word, grid, guesser_name)
     max_tries: int = 6
     started_at: float = field(default_factory=time.monotonic)
+
+    @property
+    def reward_cents(self) -> int:
+        if self.mode == "paid" and self.bet_cents > 0:
+            return int(round(self.bet_cents * 2.5))
+        return 15_000  # $150 in Free Mode
 
 
 class WordSeekManager:
@@ -419,23 +513,40 @@ class WordSeekManager:
             return None
         return g
 
-    def start(self, chat_id: int, rng: random.Random | None = None) -> tuple[bool, WordSeekGame]:
+    def start(
+        self,
+        chat_id: int,
+        mode: str = "free",
+        owner_id: int = 0,
+        owner_name: str = "",
+        bet_cents: int = 0,
+        rng: random.Random | None = None,
+    ) -> tuple[bool, WordSeekGame]:
         existing = self.get(chat_id)
         if existing:
             return False, existing
         r = rng or random
-        g = WordSeekGame(chat_id=chat_id, secret=r.choice(WORDSEEK_WORDS))
+        g = WordSeekGame(
+            chat_id=chat_id,
+            secret=r.choice(WORDSEEK_WORDS),
+            mode=mode,
+            owner_id=owner_id,
+            owner_name=owner_name,
+            bet_cents=bet_cents,
+        )
         self._games[chat_id] = g
         return True, g
 
-    def submit(self, chat_id: int, word: str, guesser_name: str) -> tuple[str, WordSeekGame | None]:
-        """Returns status: 'ignored' | 'dup' | 'playing' | 'won' | 'lost'."""
+    def submit(self, chat_id: int, word: str, guesser_name: str, guesser_id: int = 0) -> tuple[str, WordSeekGame | None]:
+        """Returns status: 'ignored' | 'not_owner' | 'dup' | 'playing' | 'won' | 'lost'."""
         g = self.get(chat_id)
         if not g:
             return "ignored", None
         w = (word or "").strip().upper()
         if len(w) != 5 or not w.isalpha():
             return "ignored", g
+        if g.mode == "paid" and g.owner_id and guesser_id and guesser_id != g.owner_id:
+            return "not_owner", g
         if any(prev[0] == w for prev in g.guesses):
             return "dup", g
         grid = evaluate_wordseek(g.secret, w)
@@ -448,14 +559,13 @@ class WordSeekManager:
             return "lost", g
         return "playing", g
 
-    def cancel(self, chat_id: int) -> bool:
-        return self._games.pop(chat_id, None) is not None
+    def cancel(self, chat_id: int) -> WordSeekGame | None:
+        return self._games.pop(chat_id, None)
 
 
 # ===================== 5. CRIMSON RED-LIGHT VAULT =====================
 
 REDLIGHT_STEPS: list[tuple[float, float]] = [
-    # (multiplier, survive_probability)
     (1.4, 0.80),
     (2.0, 0.72),
     (3.0, 0.65),
@@ -515,3 +625,380 @@ class RedLightManager:
 
     def cashout(self, user_id: int) -> RedLightRun | None:
         return self._runs.pop(user_id, None)
+
+
+# ===================== 6. OLIVIA UNO (2-6 PLAYERS) =====================
+
+UNO_COLORS = ("R", "B", "G", "Y")
+UNO_COLOR_EMOJI = {"R": "🔴", "B": "🔵", "G": "🟢", "Y": "🟡", "W": "🌈"}
+UNO_COLOR_NAME = {"R": "Red", "B": "Blue", "G": "Green", "Y": "Yellow", "W": "Wild"}
+
+
+def _build_uno_deck(rng: random.Random | None = None) -> list[tuple[str, str]]:
+    deck: list[tuple[str, str]] = []
+    for c in UNO_COLORS:
+        deck.append((c, "0"))
+        for v in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "Skip", "Rev", "+2"):
+            deck.append((c, v))
+            deck.append((c, v))
+    for _ in range(4):
+        deck.append(("W", "Wild"))
+        deck.append(("W", "+4"))
+    (rng or random).shuffle(deck)
+    return deck
+
+
+def fmt_uno_card(card: tuple[str, str]) -> str:
+    c, v = card
+    if c == "W":
+        return f"🌈 {'Wild +4' if v == '+4' else 'Wild'}"
+    return f"{UNO_COLOR_EMOJI[c]} {v}"
+
+
+def uno_card_code(card: tuple[str, str]) -> str:
+    c, v = card
+    if c == "W":
+        return "W4" if v == "+4" else "W"
+    return f"{c}{v}"
+
+
+@dataclass
+class UnoGame:
+    chat_id: int
+    players: dict[int, str] = field(default_factory=dict)  # uid -> name
+    order: list[int] = field(default_factory=list)
+    hands: dict[int, list[tuple[str, str]]] = field(default_factory=dict)
+    deck: list[tuple[str, str]] = field(default_factory=list)
+    discard: list[tuple[str, str]] = field(default_factory=list)
+    active_color: str = "R"
+    turn_idx: int = 0
+    direction: int = 1  # 1 = CW, -1 = CCW
+    phase: str = "lobby"  # lobby | active | done
+    last_action: str = ""
+    uno_called: set[int] = field(default_factory=set)
+    started_at: float = field(default_factory=time.monotonic)
+    lobby_msg_id: int = 0
+
+    @property
+    def current_uid(self) -> int:
+        return self.order[self.turn_idx % len(self.order)] if self.order else 0
+
+    @property
+    def top_card(self) -> tuple[str, str]:
+        return self.discard[-1] if self.discard else ("R", "0")
+
+
+class UnoManager:
+    def __init__(self) -> None:
+        self._games: dict[int, UnoGame] = {}
+
+    def get(self, chat_id: int) -> UnoGame | None:
+        g = self._games.get(chat_id)
+        if g and (g.phase == "done" or (time.monotonic() - g.started_at) > 1200):
+            self._games.pop(chat_id, None)
+            return None
+        return g
+
+    def create(self, chat_id: int, uid: int, name: str) -> tuple[bool, str, UnoGame | None]:
+        if self.get(chat_id):
+            return False, "An UNO match is already running in this group!", None
+        g = UnoGame(chat_id=chat_id, players={uid: name or "Player"})
+        self._games[chat_id] = g
+        return True, "UNO Lobby created!", g
+
+    def join(self, chat_id: int, uid: int, name: str) -> tuple[bool, str, UnoGame | None]:
+        g = self.get(chat_id)
+        if not g or g.phase != "lobby":
+            return False, "No open UNO lobby right now.", None
+        if uid in g.players:
+            return False, "You are already in this UNO lobby!", g
+        if len(g.players) >= 6:
+            return False, "UNO lobby is full (6/6 players)!", g
+        g.players[uid] = name or "Player"
+        return True, "Joined UNO!", g
+
+    def start(self, chat_id: int, rng: random.Random | None = None) -> tuple[bool, str, UnoGame | None]:
+        g = self.get(chat_id)
+        if not g or g.phase != "lobby":
+            return False, "No open UNO lobby to start.", None
+        if len(g.players) < 2:
+            return False, "Need at least 2 players to start UNO!", g
+        r = rng or random
+        g.deck = _build_uno_deck(r)
+        g.order = list(g.players.keys())
+        r.shuffle(g.order)
+        g.hands = {uid: [g.deck.pop() for _ in range(7)] for uid in g.order}
+        # Pick a non-wild number card as starting top card
+        first_idx = next((i for i, (c, v) in enumerate(g.deck) if c != "W" and v.isdigit()), 0)
+        top = g.deck.pop(first_idx)
+        g.discard = [top]
+        g.active_color = top[0] if top[0] != "W" else "R"
+        g.turn_idx = 0
+        g.direction = 1
+        g.phase = "active"
+        g.last_action = f"Match started! Top card: {fmt_uno_card(top)}"
+        return True, "UNO Started!", g
+
+    def _refill_deck(self, g: UnoGame) -> None:
+        if len(g.deck) < 6 and len(g.discard) > 2:
+            top = g.discard[-1]
+            rest = g.discard[:-1]
+            random.shuffle(rest)
+            g.deck.extend(rest)
+            g.discard = [top]
+
+    def can_play(self, g: UnoGame, card: tuple[str, str]) -> bool:
+        c, v = card
+        if c == "W":
+            return True
+        top_c, top_v = g.top_card
+        return c == g.active_color or v == top_v
+
+    def playable_indices(self, g: UnoGame, uid: int) -> list[int]:
+        hand = g.hands.get(uid, [])
+        return [i for i, card in enumerate(hand) if self.can_play(g, card)]
+
+    def draw_card(self, chat_id: int, uid: int) -> tuple[bool, str, UnoGame | None]:
+        g = self.get(chat_id)
+        if not g or g.phase != "active":
+            return False, "No active UNO match.", None
+        if uid != g.current_uid:
+            return False, "It is not your turn!", g
+        self._refill_deck(g)
+        if not g.deck:
+            g.deck = _build_uno_deck()
+        drawn = g.deck.pop()
+        g.hands[uid].append(drawn)
+        g.uno_called.discard(uid)
+        g.turn_idx = (g.turn_idx + g.direction) % len(g.order)
+        g.last_action = f"{g.players[uid]} drew a card."
+        return True, f"You drew {fmt_uno_card(drawn)}!", g
+
+    def play_card(self, chat_id: int, uid: int, idx: int, chosen_color: str = "") -> tuple[str, str, UnoGame | None]:
+        """Returns (status: 'err' | 'played' | 'won', msg, game)."""
+        g = self.get(chat_id)
+        if not g or g.phase != "active":
+            return "err", "No active UNO match.", None
+        if uid != g.current_uid:
+            return "err", "Wait for your turn!", g
+        hand = g.hands.get(uid, [])
+        if idx < 0 or idx >= len(hand):
+            return "err", "Invalid card.", g
+        card = hand[idx]
+        if not self.can_play(g, card):
+            return "err", f"{fmt_uno_card(card)} cannot be played on {UNO_COLOR_EMOJI[g.active_color]} {g.top_card[1]}!", g
+
+        hand.pop(idx)
+        g.discard.append(card)
+        c, v = card
+        if c == "W":
+            cc = (chosen_color or "").upper()[:1]
+            if cc not in UNO_COLORS:
+                # Pick player's most frequent color in hand
+                counts = {col: sum(1 for hc, _ in hand if hc == col) for col in UNO_COLORS}
+                cc = max(counts, key=lambda k: counts[k])
+            g.active_color = cc
+        else:
+            g.active_color = c
+
+        pname = g.players[uid]
+        if len(hand) == 0:
+            g.phase = "done"
+            g.last_action = f"{pname} played {fmt_uno_card(card)} and WON UNO!"
+            self._games.pop(chat_id, None)
+            return "won", g.last_action, g
+
+        step = 1
+        extra = ""
+        if v == "Rev":
+            if len(g.order) == 2:
+                step = 2
+                extra = " (2P Skip!)"
+            else:
+                g.direction *= -1
+                extra = " (Direction Reversed!)"
+        elif v == "Skip":
+            step = 2
+            extra = " (Next player skipped!)"
+        elif v == "+2":
+            nxt = g.order[(g.turn_idx + g.direction) % len(g.order)]
+            self._refill_deck(g)
+            for _ in range(2):
+                if g.deck:
+                    g.hands[nxt].append(g.deck.pop())
+            g.uno_called.discard(nxt)
+            step = 2
+            extra = f" ({g.players[nxt]} draws +2 & skipped!)"
+        elif v == "+4":
+            nxt = g.order[(g.turn_idx + g.direction) % len(g.order)]
+            self._refill_deck(g)
+            for _ in range(4):
+                if g.deck:
+                    g.hands[nxt].append(g.deck.pop())
+            g.uno_called.discard(nxt)
+            step = 2
+            extra = f" (Color → {UNO_COLOR_EMOJI[g.active_color]} {UNO_COLOR_NAME[g.active_color]}, {g.players[nxt]} draws +4!)"
+        elif v == "Wild":
+            extra = f" (Color → {UNO_COLOR_EMOJI[g.active_color]} {UNO_COLOR_NAME[g.active_color]})"
+
+        if len(hand) == 1:
+            extra += " 🔥 UNO!"
+
+        g.turn_idx = (g.turn_idx + g.direction * step) % len(g.order)
+        g.last_action = f"{pname} played {fmt_uno_card(card)}{extra}"
+        return "played", g.last_action, g
+
+    def parse_and_play(self, chat_id: int, uid: int, text: str) -> tuple[str, str, UnoGame | None]:
+        """Parse chat shortcut like 'R7', 'B+2', 'GSkip', 'W Red', 'W4 Blue'."""
+        g = self.get(chat_id)
+        if not g or g.phase != "active" or uid != g.current_uid:
+            return "ignored", "", None
+        raw = (text or "").strip().upper()
+        if len(raw) > 20:
+            return "ignored", "", g
+        # Match Wild or W4
+        m_wild = re.match(r"^(W4|WILD\s*\+4|\+4|W|WILD)(?:\s+(R|RED|B|BLUE|G|GREEN|Y|YELLOW))?$", raw)
+        hand = g.hands.get(uid, [])
+        if m_wild:
+            want_val = "+4" if "4" in m_wild.group(1) else "Wild"
+            col = (m_wild.group(2) or "")[:1]
+            for i, (hc, hv) in enumerate(hand):
+                if hc == "W" and hv == want_val:
+                    return self.play_card(chat_id, uid, i, col)
+            return "err", f"You don't have a {want_val} card!", g
+
+        m_col = re.match(r"^(R|RED|B|BLUE|G|GREEN|Y|YELLOW)\s*([0-9]|SKIP|REV|REVERSE|\+2)$", raw)
+        if not m_col:
+            return "ignored", "", g
+        c = m_col.group(1)[0]
+        v_raw = m_col.group(2)
+        v = "Skip" if v_raw == "SKIP" else ("Rev" if v_raw in ("REV", "REVERSE") else v_raw)
+        for i, (hc, hv) in enumerate(hand):
+            if hc == c and hv == v:
+                return self.play_card(chat_id, uid, i)
+        return "err", f"You don't have {fmt_uno_card((c, v))} in your hand!", g
+
+    def cancel(self, chat_id: int) -> bool:
+        return self._games.pop(chat_id, None) is not None
+
+
+# ===================== 7. OLIVIA LUDO (2-4 PLAYERS) =====================
+
+LUDO_COLORS = ("🔴", "🔵", "🟢", "🟡")
+LUDO_TRACK_LEN = 28
+LUDO_SAFE_TILES = {0, 7, 14, 21, 28}
+
+
+@dataclass
+class LudoGame:
+    chat_id: int
+    players: dict[int, str] = field(default_factory=dict)  # uid -> name
+    order: list[int] = field(default_factory=list)
+    colors: dict[int, str] = field(default_factory=dict)
+    positions: dict[int, int] = field(default_factory=dict)  # uid -> 0..28
+    turn_idx: int = 0
+    phase: str = "lobby"  # lobby | active | done
+    last_action: str = ""
+    started_at: float = field(default_factory=time.monotonic)
+    lobby_msg_id: int = 0
+
+    @property
+    def current_uid(self) -> int:
+        return self.order[self.turn_idx % len(self.order)] if self.order else 0
+
+
+class LudoManager:
+    def __init__(self) -> None:
+        self._games: dict[int, LudoGame] = {}
+
+    def get(self, chat_id: int) -> LudoGame | None:
+        g = self._games.get(chat_id)
+        if g and (g.phase == "done" or (time.monotonic() - g.started_at) > 1200):
+            self._games.pop(chat_id, None)
+            return None
+        return g
+
+    def create(self, chat_id: int, uid: int, name: str) -> tuple[bool, str, LudoGame | None]:
+        if self.get(chat_id):
+            return False, "A Ludo match is already running in this group!", None
+        g = LudoGame(chat_id=chat_id, players={uid: name or "Player"})
+        self._games[chat_id] = g
+        return True, "Ludo Lobby created!", g
+
+    def join(self, chat_id: int, uid: int, name: str) -> tuple[bool, str, LudoGame | None]:
+        g = self.get(chat_id)
+        if not g or g.phase != "lobby":
+            return False, "No open Ludo lobby right now.", None
+        if uid in g.players:
+            return False, "You are already in this Ludo lobby!", g
+        if len(g.players) >= 4:
+            return False, "Ludo lobby is full (4/4 players)!", g
+        g.players[uid] = name or "Player"
+        return True, "Joined Ludo!", g
+
+    def start(self, chat_id: int, rng: random.Random | None = None) -> tuple[bool, str, LudoGame | None]:
+        g = self.get(chat_id)
+        if not g or g.phase != "lobby":
+            return False, "No open Ludo lobby to start.", None
+        if len(g.players) < 2:
+            return False, "Need at least 2 players to start Ludo!", g
+        r = rng or random
+        g.order = list(g.players.keys())
+        r.shuffle(g.order)
+        for i, uid in enumerate(g.order):
+            g.colors[uid] = LUDO_COLORS[i % len(LUDO_COLORS)]
+            g.positions[uid] = 0
+        g.turn_idx = 0
+        g.phase = "active"
+        g.last_action = "Race to Tile 28 🏠! Roll 6 for bonus turn & land on rivals to capture!"
+        return True, "Ludo Started!", g
+
+    def roll(self, chat_id: int, uid: int, rng: random.Random | None = None) -> tuple[str, int, str, LudoGame | None]:
+        """Returns (status: 'err' | 'rolled' | 'won', dice, msg, game)."""
+        g = self.get(chat_id)
+        if not g or g.phase != "active":
+            return "err", 0, "No active Ludo match.", None
+        if uid != g.current_uid:
+            return "err", 0, "Wait for your turn!", g
+
+        dice = (rng or random).randint(1, 6)
+        cur = g.positions[uid]
+        pname = g.players[uid]
+        col = g.colors[uid]
+        bonus = dice == 6
+        note = ""
+
+        if cur + dice > LUDO_TRACK_LEN:
+            note = f"{col} {pname} rolled 🎲 {dice} — needs exact {LUDO_TRACK_LEN - cur} to finish!"
+        else:
+            new_pos = cur + dice
+            g.positions[uid] = new_pos
+            if new_pos == LUDO_TRACK_LEN:
+                g.phase = "done"
+                g.last_action = f"{col} {pname} rolled 🎲 {dice} and reached 🏠 HOME!"
+                self._games.pop(chat_id, None)
+                return "won", dice, g.last_action, g
+
+            captured: list[str] = []
+            if new_pos not in LUDO_SAFE_TILES:
+                for other_uid, opos in list(g.positions.items()):
+                    if other_uid != uid and opos == new_pos:
+                        g.positions[other_uid] = 0
+                        captured.append(f"{g.colors[other_uid]} {g.players[other_uid]}")
+                        bonus = True
+            if captured:
+                note = f"{col} {pname} rolled 🎲 {dice} → Tile {new_pos} & ⚔️ CAPTURED {', '.join(captured)}! (+Bonus Roll!)"
+            elif new_pos in LUDO_SAFE_TILES:
+                note = f"{col} {pname} rolled 🎲 {dice} → Tile {new_pos} ⭐ Safe Zone!"
+            else:
+                note = f"{col} {pname} rolled 🎲 {dice} → Tile {new_pos}/{LUDO_TRACK_LEN}"
+            if dice == 6 and not captured:
+                note += " 🔥 Bonus Roll!"
+
+        if not bonus:
+            g.turn_idx = (g.turn_idx + 1) % len(g.order)
+        g.last_action = note
+        return "rolled", dice, note, g
+
+    def cancel(self, chat_id: int) -> bool:
+        return self._games.pop(chat_id, None) is not None
