@@ -190,7 +190,10 @@ def owner_media_kb(user_id: int, slots: dict) -> InlineKeyboardMarkup:
             _slot_btn("kiss_media", "𝐊ɪss"),
         ],
         [
+            _slot_btn("heist_media", "𝐇ᴇɪsᴛ 𝐏ɪᴄ"),
             _slot_btn("logger_media", "𝐋ᴏɢɢᴇʀ 𝐏ɪᴄ"),
+        ],
+        [
             _btn("🗑 𝐑ᴇsᴇᴛ 𝐀ʟʟ", callback_data=make_cb(user_id, "om_reset_all"), style="danger"),
         ],
         [_btn("◀ 𝐎ᴡɴᴇʀ 𝐏ᴀɴᴇʟ", callback_data=make_cb(user_id, "owner", "home"))],
@@ -406,10 +409,13 @@ def help_kb(user_id: int, is_group: bool = False, auto_quiz_on: bool = True) -> 
     return InlineKeyboardMarkup(rows)
 
 
-def heist_join_kb(chat_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+def heist_join_kb(chat_id: int, can_launch: bool = False) -> InlineKeyboardMarkup:
+    rows = [
         [_btn("🤝 𝐉ᴏɪɴ 𝐇ᴇɪsᴛ ($100)", callback_data=make_cb(0, "heist_join", str(chat_id)), style="success")]
-    ])
+    ]
+    if can_launch:
+        rows.append([_btn("🚀 𝐒ᴛᴀʀᴛ 𝐍ᴏᴡ (𝐋ᴇᴀᴅᴇʀ)", callback_data=make_cb(0, "heist_go", str(chat_id)), style="primary")])
+    return InlineKeyboardMarkup(rows)
 
 
 def admin_kb(user_id: int, is_owner: bool, maintenance: bool) -> InlineKeyboardMarkup:
