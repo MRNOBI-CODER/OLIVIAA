@@ -2,6 +2,7 @@
 
 import asyncio
 import html
+import io
 import logging
 import random
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
+from adapters.telegram.ui.card_maker import render_couple_card
 from adapters.telegram.ui.effects import EFFECT_CONFETTI, EFFECT_FIRE, EFFECT_HEART, effect_kwargs
 from adapters.telegram.ui.keyboards import marry_kb, tod_kb
 from adapters.telegram.ui.typography import fmt_cents, stylize_ego, title
@@ -23,20 +25,20 @@ from modules.stickers.service import StickerBrain
 logger = logging.getLogger(__name__)
 
 HUG_LINES = [
-    "{a} ne {b} ko ekdum tight jhappi di! 🤗❤️",
-    "{a} ne pyaar se {b} ko gale laga liya! 🫂✨",
-    "Aww! {a} gave {b} the warmest hug ever! 💕🤗",
+    "{a} gave {b} the warmest, tightest hug! 🤗❤️",
+    "{a} wrapped {b} in a cozy hug! 🫂✨",
+    "Aww! {a} gave {b} the sweetest hug ever! 💕🤗",
 ]
 
 KISS_LINES = [
-    "{a} ne {b} ko ek cute sa kiss diya! 😘❤️",
-    "Oye hoye! {a} kissed {b} — sab sharma gaye! 💋✨",
-    "{a} ne pyaar se {b} ko kiss kiya! 😘💕",
+    "{a} sent {b} a sweet kiss! 😘❤️",
+    "{a} kissed {b} — everyone is blushing! 💋✨",
+    "{a} gave {b} an affectionate kiss! 😘💕",
 ]
 
 MARRY_PROPOSAL_LINES = [
-    "💍 𝐌ᴀʀʀɪᴀɢᴇ 𝐏ʀᴏᴘᴏsᴀʟ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{a} ne ghutno pe baith kar {b} ko shaadi ke liye propose kiya hai! ❤️✨\n\nKya {b} ye rishta qubool karega/karegi? Neeche button dabao!",
-    "💍 𝐖ᴇᴅᴅɪɴɢ 𝐏ʀᴏᴘᴏsᴀʟ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\nOye hoye! {a} chahta/chahti hai ki {b} uska lifetime partner bane! 💕\n\n{b}, haan bolna hai ya dil todna hai? 👇",
+    "💍 𝐌ᴀʀʀɪᴀɢᴇ 𝐏ʀᴏᴘᴏsᴀʟ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{a} has proposed marriage to {b}! ❤️✨\n\n{b}, do you accept this proposal? Choose below:",
+    "💍 𝐖ᴇᴅᴅɪɴɢ 𝐏ʀᴏᴘᴏsᴀʟ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{a} wants {b} to be their partner for life! 💕\n\n{b}, will you say yes or decline? 👇",
 ]
 
 
@@ -85,7 +87,7 @@ class ExtraHandlers:
         global_game = await self.mongo.get_feature_flag("global_game_enabled", default=True)
         if not global_game:
             if update.message:
-                await update.message.reply_text("Game Mode abhi Owner ne OFF kar rakha hai.")
+                await update.message.reply_text("Game Mode is currently disabled by the Bot Owner.")
             return False
         return True
 
@@ -155,7 +157,7 @@ class ExtraHandlers:
             f"☠ 𝐌ᴏsᴛ 𝐖ᴀɴᴛᴇᴅ: {name} (`{uid}`)\n"
             f"🔫 𝐊ɪʟʟs: {event.get('kills', 0)} | 💸 𝐑ᴏʙs: {event.get('robs', 0)} | 🔥 𝐂ʀɪᴍᴇ 𝐒ᴄᴏʀᴇ: {event.get('crime_score', 0)}\n"
             f"💰 𝐑ᴇᴡᴀʀᴅ 𝐏ʀɪᴢᴇ: {prize_str}\n\n"
-            "Jo bhi isko `/kill` ya `/rob` karega, usko seedha ye poora reward milega! 🔥"
+            "Eliminate or rob this target via `/kill` or `/rob` to claim the full bounty! 🔥"
         )
 
         dp_file_id: str | None = None
@@ -187,33 +189,54 @@ class ExtraHandlers:
         if not msg or not proposer:
             return
         if not msg.reply_to_message or not msg.reply_to_message.from_user:
-            await msg.reply_text("Jisse shaadi karni hai uske message pe reply karke `/marry` bhej! 💍")
+            await msg.reply_text("Reply to a user's message with `/marry` to send a marriage proposal. 💍")
             return
         target = msg.reply_to_message.from_user
         if target.id == proposer.id:
-            await msg.reply_text("Khud se shaadi nahi kar sakte bhai! 😂")
+            await msg.reply_text("You cannot marry yourself.")
             return
         if target.is_bot:
-            await msg.reply_text("Bot se shaadi? Kisi real insaan ko propose kar! 😏")
+            await msg.reply_text("You cannot marry a bot. Reply to a real user to propose! 😏")
             return
 
         p_doc = await self.mongo.db.users.find_one({"user_id": proposer.id}) or {}
         t_doc = await self.mongo.db.users.find_one({"user_id": target.id}) or {}
         if p_doc.get("partner_id"):
-            await msg.reply_text(f"Tu pehle se {p_doc.get('partner_name', 'kisi')} se married hai! Pehle `/divorce` kar.")
+            await msg.reply_text(f"You are already married to {p_doc.get('partner_name', 'someone')}. Use `/divorce` first.")
             return
         if t_doc.get("partner_id"):
-            await msg.reply_text(f"{target.first_name or 'Ye user'} pehle se married hai! 💔")
+            await msg.reply_text(f"{target.first_name or 'This user'} is already married. 💔")
             return
 
-        tag_a = mention_html(proposer.id, proposer.first_name or "User")
-        tag_b = mention_html(target.id, target.first_name or "User")
+        p_name = proposer.first_name or "User"
+        t_name = target.first_name or "User"
+        tag_a = mention_html(proposer.id, p_name)
+        tag_b = mention_html(target.id, t_name)
         caption = random.choice(MARRY_PROPOSAL_LINES).format(a=tag_a, b=tag_b)
+        kb = marry_kb(target.id, proposer.id)
+        is_private = bool(msg.chat and msg.chat.type == "private")
+        card_bytes = await render_couple_card(
+            context.bot, self.mongo, "marry", proposer.id, p_name, target.id, t_name
+        )
+        if card_bytes:
+            try:
+                buf = io.BytesIO(card_bytes)
+                buf.name = "marry_card.jpg"
+                await msg.reply_photo(
+                    photo=buf,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                    **effect_kwargs(EFFECT_HEART, is_private),
+                )
+                return
+            except Exception as exc:
+                logger.warning("Marry composite photo send failed (%s), falling back.", exc)
         await self._send_slot_media_html(
             msg,
             slot="marry_media",
             html_caption=caption,
-            reply_markup=marry_kb(target.id, proposer.id),
+            reply_markup=kb,
             effect_id=EFFECT_HEART,
         )
 
@@ -225,7 +248,7 @@ class ExtraHandlers:
         u_doc = await self.mongo.db.users.find_one({"user_id": user.id}) or {}
         partner_id = u_doc.get("partner_id")
         if not partner_id:
-            await msg.reply_text("Tu abhi single hai, kisse divorce lega? 😂")
+            await msg.reply_text("You are currently single.")
             return
         partner_name = u_doc.get("partner_name") or f"User {partner_id}"
         await self.mongo.db.users.update_one(
@@ -236,12 +259,22 @@ class ExtraHandlers:
             {"user_id": int(partner_id)},
             {"$unset": {"partner_id": "", "partner_name": "", "married_at": ""}},
         )
-        tag_a = mention_html(user.id, user.first_name or "User")
+        u_name = user.first_name or "User"
+        tag_a = mention_html(user.id, u_name)
         tag_b = mention_html(int(partner_id), partner_name)
-        await msg.reply_text(
-            f"💔 𝐃ɪᴠᴏʀᴄᴇ 𝐂ᴏɴғɪʀᴍᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{tag_a} aur {tag_b} ka rishta khatam ho gaya! Ab dono azaad panchi hain. 🕊",
-            parse_mode=ParseMode.HTML,
+        caption = f"💔 𝐃ɪᴠᴏʀᴄᴇ 𝐂ᴏɴғɪʀᴍᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{tag_a} and {tag_b} are now officially divorced. 🕊"
+        card_bytes = await render_couple_card(
+            context.bot, self.mongo, "divorce", user.id, u_name, int(partner_id), partner_name
         )
+        if card_bytes:
+            try:
+                buf = io.BytesIO(card_bytes)
+                buf.name = "divorce_card.jpg"
+                await msg.reply_photo(photo=buf, caption=caption, parse_mode=ParseMode.HTML)
+                return
+            except Exception as exc:
+                logger.warning("Divorce composite photo send failed (%s), falling back.", exc)
+        await self._send_slot_media_html(msg, slot="divorce_media", html_caption=caption)
 
     async def cmd_hug(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.message
@@ -249,11 +282,11 @@ class ExtraHandlers:
         if not msg or not sender:
             return
         if not msg.reply_to_message or not msg.reply_to_message.from_user:
-            await msg.reply_text("Jisko hug karna hai uske message pe reply karke `/hug` bhej! 🤗")
+            await msg.reply_text("Reply to a user's message with `/hug` to send a warm hug. 🤗")
             return
         target = msg.reply_to_message.from_user
         if target.id == sender.id:
-            await msg.reply_text("Khud ko hug kar raha hai? Aaja main de deti hoon ek virtual jhappi! 🤗")
+            await msg.reply_text("Sending you a warm virtual hug! 🤗")
             return
         tag_a = mention_html(sender.id, sender.first_name or "User")
         tag_b = mention_html(target.id, target.first_name or "User")
@@ -266,11 +299,11 @@ class ExtraHandlers:
         if not msg or not sender:
             return
         if not msg.reply_to_message or not msg.reply_to_message.from_user:
-            await msg.reply_text("Jisko kiss karna hai uske message pe reply karke `/kiss` bhej! 😘")
+            await msg.reply_text("Reply to a user's message with `/kiss` to send a kiss. 😘")
             return
         target = msg.reply_to_message.from_user
         if target.id == sender.id:
-            await msg.reply_text("Khud ko kiss? Mirror mein dekh kar kar le bhai! 😂")
+            await msg.reply_text("You cannot use `/kiss` on yourself.")
             return
         tag_a = mention_html(sender.id, sender.first_name or "User")
         tag_b = mention_html(target.id, target.first_name or "User")
@@ -341,7 +374,7 @@ class ExtraHandlers:
             return
         target = _target_id_from_update(update, context)
         if not target or not context.args:
-            await update.message.reply_text("Reply karke `/give <amount>` ya `/give <user_id> <amount>` use kar (9.8% tax lagta hai).")
+            await update.message.reply_text("Usage: Reply with `/give <amount>` or use `/give <user_id> <amount>` (9.8% transfer tax applies).")
             return
         amt_str = context.args[1] if (update.message.reply_to_message is None and len(context.args) >= 2) else context.args[0]
         cents = _parse_cents_arg(amt_str)
@@ -437,7 +470,7 @@ class ExtraHandlers:
         board = "\n".join(
             f"{i}. {r.get('name') or r['user_id']} — {r.get('crime_score', 0)} crimes ({r.get('kills', 0)}K/{r.get('robs', 0)}R)"
             for i, r in enumerate(top, 1)
-        ) or "Abhi koi criminal record nahi hai."
+        ) or "No criminal records logged yet."
 
         if current:
             uid = current["user_id"]
@@ -446,7 +479,7 @@ class ExtraHandlers:
                 f"☠ Criminal: {current.get('name') or uid} (`{uid}`)\n"
                 f"🔥 Crime Score: {current.get('crime_score', 0)} ({current.get('kills', 0)} kills, {current.get('robs', 0)} robs)\n"
                 f"💰 Prize: {fmt_cents(current.get('auto_wanted_prize_cents', 0))}\n"
-                "Target ko `/kill` ya `/rob` karke prize claim karo!\n\n"
+                "Use `/kill` or `/rob` on the target to claim the reward!\n\n"
                 f"📋 Top Criminals:\n{board}"
             )
             try:
@@ -461,7 +494,7 @@ class ExtraHandlers:
 
         await update.message.reply_text(
             "🚨 𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ 𝐁ᴏᴀʀᴅ\n\n"
-            "Abhi koi active Auto-Wanted target nahi hai (min 3 kills+robs pe auto lagta hai, prize $1,000–$5,000).\n\n"
+            "No active Auto-Wanted target right now. Auto-Wanted triggers at 3+ combined kills & robberies (Reward: $1,000–$5,000).\n\n"
             f"📋 Top Criminals:\n{board}"
         )
 
@@ -535,7 +568,7 @@ class ExtraHandlers:
             it = await self.game.get_catalog_item(k)
             label = it["name"] if it else k
             lines.append(f"• {label} (ID: `{k}`) — x{v}")
-        body = "\n".join(lines) or "Inventory khali hai. `/shop` se gifts kharid!"
+        body = "\n".join(lines) or "Your Inventory is empty. Browse `/shop` to purchase items."
         await update.message.reply_text(f"🎒 {stylize_ego('Inventory')}\n\n{body}\n\nGift bhejne ke liye: `/gift <item_id>` (reply karke)")
 
     async def cmd_garage(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -545,8 +578,8 @@ class ExtraHandlers:
         vehs = acc.get("vehicles", [])
         bikes = [v for v in vehs if v.get("category") == "bikes" or str(v.get("id", "")).startswith("bike_")]
         cars = [v for v in vehs if v not in bikes]
-        b_txt = "\n".join(f"  • {v['name']} — ID: `{v.get('id', '-')}`" for v in bikes) or "  • Koi bike nahi hai"
-        c_txt = "\n".join(f"  • {v['name']} — ID: `{v.get('id', '-')}`" for v in cars) or "  • Koi car nahi hai"
+        b_txt = "\n".join(f"  • {v['name']} — ID: `{v.get('id', '-')}`" for v in bikes) or "  • No bikes owned"
+        c_txt = "\n".join(f"  • {v['name']} — ID: `{v.get('id', '-')}`" for v in cars) or "  • No cars owned"
         await update.message.reply_text(
             f"🚘 {stylize_ego('Garage')} ({len(vehs)}/{MAX_VEHICLES})\n\n"
             f"🏍 {stylize_ego('Bikes')} ({len(bikes)}):\n{b_txt}\n\n"
@@ -565,7 +598,7 @@ class ExtraHandlers:
             it = await self.game.get_catalog_item(k)
             label = it["name"] if it else k
             lines.append(f"• {label} (ID: `{k}`) — x{v}")
-        body = "\n".join(lines) or "Gift Vault khali hai."
+        body = "\n".join(lines) or "Your Gift Vault is empty."
         await update.message.reply_text(f"🎁 {stylize_ego('Gift Vault')}\n\n{body}")
 
     # ---------- Owner Shop Catalog Commands (/additem, /delitem, /setitempic) ----------
@@ -668,7 +701,7 @@ class ExtraHandlers:
         if not update.message or not update.effective_user:
             return
         await update.message.reply_text(
-            "🎲 𝐓ʀᴜᴛʜ 𝐨ʀ 𝐃ᴀʀᴇ — 𝐎ʟɪᴠɪᴀ 𝐄ᴅɪᴛɪᴏɴ\n\nHimmat hai toh choose kar! 😏",
+            "🎲 𝐓ʀᴜᴛʜ 𝐨ʀ 𝐃ᴀʀᴇ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\nPick your challenge below:",
             reply_markup=tod_kb(update.effective_user.id),
         )
 
@@ -679,7 +712,7 @@ class ExtraHandlers:
         if not msg or not update.effective_user or not self._is_owner(update.effective_user.id):
             return
         if not self.stickers:
-            await msg.reply_text("Sticker Brain initialized nahi hai.")
+            await msg.reply_text("Sticker Brain is not initialized.")
             return
         pack_name = ""
         if msg.reply_to_message and msg.reply_to_message.sticker and msg.reply_to_message.sticker.set_name:
@@ -688,15 +721,15 @@ class ExtraHandlers:
             raw = context.args[0].strip()
             pack_name = raw.rstrip("/").split("/")[-1]
         if not pack_name:
-            await msg.reply_text("Usage: Kisi sticker pe reply karke `/addpack` likh, ya `/addpack <pack_name_ya_link>` bhej!")
+            await msg.reply_text("Usage: Reply to any sticker with `/addpack`, or send `/addpack <pack_name_or_link>`.")
             return
-        wait = await msg.reply_text(f"🎭 `{pack_name}` pack ke stickers dekh kar samajh rahi hoon... ek min ruk!")
+        wait = await msg.reply_text(f"🎭 Analyzing stickers in `{pack_name}`... please wait.")
         try:
             added, total = await self.stickers.import_sticker_pack(context.bot, pack_name, max_stickers=30)
             await wait.edit_text(
-                f"✅ `{pack_name}` import ho gaya!\n"
+                f"✅ Imported `{pack_name}` successfully!\n"
                 f"Naye stickers seekhe: {added}/{total}\n"
-                "Ab Olivia situation aur mood dekh kar smartly ye stickers use karegi!"
+                "Olivia will now use these stickers contextually based on conversation mood."
             )
         except Exception as exc:
             await wait.edit_text(f"❌ Pack import fail hua: {str(exc)[:140]}")
@@ -735,7 +768,7 @@ class ExtraHandlers:
             return
         docs = await self.mongo.db.groups.find().limit(25).to_list(length=25)
         if not docs:
-            await update.message.reply_text("Abhi koi group tracked nahi hai.")
+            await update.message.reply_text("No active groups are currently tracked.")
             return
         body = "\n".join(f"• {d.get('title') or 'Group'} ({d['chat_id']})" for d in docs)
         await update.message.reply_text(f"👥 Groups ({len(docs)})\n\n{body}")
@@ -749,7 +782,7 @@ class ExtraHandlers:
         if not reply_msg and not text:
             await msg.reply_text(
                 f"Usage: `/{'gbroadcast' if target_kind == 'groups' else 'broadcast'} <text>`\n"
-                "Ya kisi bhi photo/video/message pe reply karke command bhej!"
+                "Or reply to any photo, video, or message with the broadcast command."
             )
             return
 
