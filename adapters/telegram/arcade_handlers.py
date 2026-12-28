@@ -1,7 +1,19 @@
-"""OLIVIA ARCADE Handlers — /games, /undercover, /battle, /kbc, /wordseek (/ws), /redlight."""
+"""OLIVIA ARCADE — Telegram Handlers & Inline UI (Ego Networks).
+
+Zero-load, pure-Python interactive games with Bot API 9.4 colored buttons:
+- /games                        — Unified OLIVIA Arcade Hub (bridged with /game)
+- /undercover                   — Undercover Impostor (60s lobby, multi-round, open controls)
+- /battle [bet]                 — 1v1 Roast Battle Arena (guaranteed Draw/Cancel refunds)
+- /kbc                          — Olivia Hotseat — Desi KBC (10-level ladder + 3 lifelines)
+- /wordseek | /workseek | /ws   — WordSeek 5-letter Wordle (Free Mode + Paid Challenge Mode)
+- /redlight [bet]               — Crimson Red-Light Vault (step-multiplier + Cash Out)
+- /uno                          — OLIVIA UNO (2-6 players, 60s lobby, private hand peek & quick-play)
+- /ludo                         — OLIVIA Ludo (2-4 players, 60s lobby, 28-tile race, capture & bonus roll)
+"""
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import random
@@ -12,95 +24,119 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from adapters.telegram.ui.card_maker import mention_html
-from adapters.telegram.ui.keyboards import _btn
-from adapters.telegram.ui.typography import fmt_cents
+from adapters.telegram.ui.keyboards import _btn, game_center_kb
+from adapters.telegram.ui.theme import stylize_ego
 from config.settings import Settings
 from core.ai_router import AIRouter
-from db.mongo import MongoManager
+from db.mongo import MongoStore
 from modules.game.arcade import (
     KBC_LADDER_CENTS,
+    LUDO_TRACK_LEN,
     REDLIGHT_STEPS,
+    UNO_COLOR_EMOJI,
+    UNO_COLOR_NAME,
     KBCManager,
-    RoastBattleManager,
+    LudoGame,
+    LudoManager,
     RedLightManager,
+    RoastBattleManager,
+    UndercoverGame,
     UndercoverManager,
+    UnoGame,
+    UnoManager,
+    WordSeekGame,
     WordSeekManager,
+    fmt_uno_card,
+    uno_card_code,
 )
-from modules.game.service import GameService
+from modules.game.service import GameService, fmt_cents
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("olivia.arcade")
 
-UNDERCOVER_WIN_CENTS = 25_000      # $250 per innocent when impostor is caught
-UNDERCOVER_IMP_WIN_CENTS = 40_000  # $400 to impostor if they escape
-WORDSEEK_WIN_CENTS = 20_000        # $200 to whoever cracks the 5-letter word
-
-
-async def _edit_safe(query, text: str, reply_markup=None, parse_mode=ParseMode.HTML) -> None:
-    try:
-        await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
-    except BadRequest as exc:
-        if "message is not modified" in str(exc).lower():
-            return
-        logger.debug("Arcade edit_message_text skipped: %s", exc)
+UNDERCOVER_CIVILIAN_REWARD = 25_000   # $250 each
+UNDERCOVER_IMPOSTOR_REWARD = 40_000   # $400
+UNO_WIN_REWARD = 35_000               # $350
+LUDO_WIN_REWARD = 30_000              # $300
+LOBBY_TIMEOUT_SECONDS = 60
 
 
 class ArcadeHandlers:
-    """Self-contained handler suite for OLIVIA's original Arcade Games."""
-
-    def __init__(self, mongo: MongoManager, settings: Settings, router: AIRouter) -> None:
+    def __init__(self, mongo: MongoStore, settings: Settings, router: AIRouter) -> None:
         self.mongo = mongo
         self.settings = settings
         self.router = router
-        self.game = GameService(mongo.db)
+        self.game = GameService(mongo)
 
         self.undercover = UndercoverManager()
-        self.battles = RoastBattleManager()
+        self.battle = RoastBattleManager()
         self.kbc = KBCManager()
         self.wordseek = WordSeekManager()
         self.redlight = RedLightManager()
+        self.uno = UnoManager()
+        self.ludo = LudoManager()
 
-    def _is_owner(self, uid: int) -> bool:
-        return uid in self.settings.owner_id_set
+        # Strong references to active lobby timer tasks so asyncio never drops them
+        self._tasks: set[asyncio.Task] = set()
 
-    async def _credit_wallet(self, uid: int, name: str, delta_cents: int) -> None:
-        await self.game.get_or_create_account(uid, name)
+    def _spawn(self, coro) -> asyncio.Task:
+        t = asyncio.create_task(coro)
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
+        return t
+
+    async def _credit(self, uid: int, name: str, cents: int) -> None:
+        if cents <= 0:
+            return
+        await self.game.get_or_create_account(uid, name or "Player")
         await self.mongo.db.game_accounts.update_one(
             {"user_id": uid},
-            {"$inc": {"wallet_cents": int(delta_cents)}},
+            {"$inc": {"wallet_cents": cents}},
         )
 
-    # ===================== /games ARCADE HUB =====================
+    async def _debit(self, uid: int, name: str, cents: int) -> tuple[bool, int]:
+        acc = await self.game.get_or_create_account(uid, name or "Player")
+        bal = int(acc.get("wallet_cents", 0))
+        if bal < cents:
+            return False, bal
+        await self.mongo.db.game_accounts.update_one(
+            {"user_id": uid},
+            {"$inc": {"wallet_cents": -cents}},
+        )
+        return True, bal - cents
 
-    def _arcade_hub_text(self) -> str:
+    # ===================== UNIFIED /GAMES HUB =====================
+
+    def _hub_text(self) -> str:
         return (
-            "🕹 <b>𝐎ʟɪᴠɪᴀ 𝐀ʀᴄᴀᴅᴇ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪</b>\n\n"
-            "Original multiplayer & solo games linked directly to your Olivia Wallet:\n\n"
-            "🕵️ <b>Undercover Impostor</b> — <code>/undercover</code>\n"
-            "   3–8 players social deduction party game (spot the fake word!)\n"
-            "🎤 <b>Roast Battle Arena</b> — <code>/battle [bet]</code>\n"
-            "   1v1 roast duel with live Group Vote + Olivia AI Judge\n"
-            "💰 <b>Olivia Hotseat (Desi KBC)</b> — <code>/kbc</code>\n"
-            "   10-level ladder ($100 → $10,000) with 3 real Lifelines\n"
-            "🔴 <b>Crimson Red-Light Vault</b> — <code>/redlight [bet]</code>\n"
-            "   High-tension vault dash up to <b>10x</b> — Cash Out anytime!\n"
-            "🔤 <b>WordSeek (Wordle)</b> — <code>/wordseek</code> or <code>/ws</code>\n"
-            "   Crack the 5-letter word in 6 tries for +$200 Wallet\n"
-            "🏦 <b>Team Vault Heist</b> — <code>/heist</code>  •  🎌 <b>Anime Quiz</b> — <code>/quiz</code>\n\n"
-            "Tap any game below to start instantly!"
+            f"🕹️ <b>{stylize_ego('OLIVIA ARCADE HUB')}</b>\n\n"
+            "<b>Original &amp; Classic Group Games — Zero Lag, Real Wallet Rewards:</b>\n\n"
+            "🕵️ <b>/undercover</b> — 3–8P Social Deduction (60s lobby, multi-round)\n"
+            "🎤 <b>/battle [bet]</b> — 1v1 Roast Battle + Olivia Judge (Draw/Cancel refund)\n"
+            "🃏 <b>/uno</b> — Classic 2–6P UNO (+$350 Winner Reward)\n"
+            "🎲 <b>/ludo</b> — Fast 2–4P Ludo Race (+$300 Winner Reward)\n"
+            "🧠 <b>/kbc</b> — Desi KBC Hotseat ($100 → $10,000 + 3 Lifelines)\n"
+            "🔤 <b>/wordseek</b> <i>(/workseek, /ws)</i> — Free &amp; Paid 2.5x Challenge\n"
+            "🚦 <b>/redlight [bet]</b> — High-Stakes Vault Dash (Up to 10x)\n\n"
+            "🏦 <i>Also live:</i> <b>/heist</b> (Team Vault) • <b>/quiz</b> (Anime Quiz) • <b>/game</b> (Economy)"
         )
 
-    def _arcade_hub_kb(self) -> InlineKeyboardMarkup:
+    def _hub_kb(self) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([
             [
                 _btn("🕵️ 𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ", callback_data="arc:launch:undercover", style="primary"),
-                _btn("🎤 𝐑ᴏᴀsᴛ 𝐁ᴀᴛᴛʟᴇ", callback_data="arc:launch:battle", style="danger"),
+                _btn("🃏 𝐔𝐍𝐎", callback_data="arc:launch:uno", style="danger"),
             ],
             [
-                _btn("💰 𝐃ᴇsɪ 𝐊𝐁𝐂", callback_data="arc:launch:kbc", style="success"),
-                _btn("🔴 𝐑ᴇᴅ-𝐋ɪɢʜᴛ 𝐕ᴀᴜʟᴛ", callback_data="arc:launch:redlight", style="danger"),
+                _btn("🎲 𝐋ᴜᴅᴏ", callback_data="arc:launch:ludo", style="success"),
+                _btn("🧠 𝐊𝐁𝐂 𝐇ᴏᴛsᴇᴀᴛ", callback_data="arc:launch:kbc", style="primary"),
             ],
             [
-                _btn("🔤 𝐖ᴏʀᴅ𝐒ᴇᴇᴋ", callback_data="arc:launch:wordseek", style="primary"),
+                _btn("🔤 𝐖ᴏʀᴅ𝐒ᴇᴇᴋ", callback_data="arc:launch:wordseek", style="success"),
+                _btn("🚦 𝐑ᴇᴅ-𝐋ɪɢʜᴛ ($100)", callback_data="arc:launch:redlight", style="danger"),
+            ],
+            [
+                _btn("🎤 𝐑ᴏᴀsᴛ 𝐁ᴀᴛᴛʟᴇ 𝐈ɴғᴏ", callback_data="arc:launch:battle_help"),
+                _btn("💰 𝐄ᴄᴏɴᴏᴍʏ (/game)", callback_data="arc:econ"),
             ],
         ])
 
@@ -108,317 +144,759 @@ class ArcadeHandlers:
         if not update.message:
             return
         await update.message.reply_text(
-            self._arcade_hub_text(),
+            self._hub_text(),
             parse_mode=ParseMode.HTML,
-            reply_markup=self._arcade_hub_kb(),
+            reply_markup=self._hub_kb(),
         )
 
     # ===================== 1. UNDERCOVER IMPOSTOR =====================
 
-    def _uc_lobby_text(self, g) -> str:
-        plist = "\n".join(f"• {mention_html(uid, nm)}" for uid, nm in g.players.items())
+    def _uc_lobby_text(self, g: UndercoverGame) -> str:
+        plist = "\n".join(
+            f"  {i + 1}. {mention_html(uid, name)}"
+            for i, (uid, name) in enumerate(g.players.items())
+        )
         return (
-            "🕵️ <b>𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ 𝐈ᴍᴘᴏsᴛᴏʀ — 𝐋ᴏʙʙʏ</b>\n\n"
-            f"Players ({len(g.players)}/8, min 3):\n{plist}\n\n"
-            "Everyone gets the same secret word — except 1 hidden <b>Impostor</b> who gets a slightly different word!\n"
-            "Tap <b>Join</b> below, then Host taps <b>Start Game</b>."
+            f"🕵️ <b>{stylize_ego('UNDERCOVER IMPOSTOR')} — LOBBY</b>\n\n"
+            f"👥 <b>Players ({len(g.players)}/8):</b>\n{plist}\n\n"
+            f"⏱️ <b>Join Window:</b> 60 seconds (auto-starts at 3+ players)\n"
+            f"🔓 <b>Controls:</b> Open to all joined players!\n"
+            f"💰 <b>Rewards:</b> +$250 each (Civilians) | +$400 (Impostor)\n\n"
+            "<i>Tap Join below! Any joined player can start once 3+ join.</i>"
         )
 
-    def _uc_lobby_kb(self, chat_id: int, count: int) -> InlineKeyboardMarkup:
-        rows = [[_btn("🤝 𝐉ᴏɪɴ 𝐆ᴀᴍᴇ", callback_data=f"arc:uc_join:{chat_id}", style="success")]]
-        if count >= 3:
-            rows.append([_btn("🚀 𝐒ᴛᴀʀᴛ 𝐆ᴀᴍᴇ", callback_data=f"arc:uc_start:{chat_id}", style="primary")])
-        rows.append([_btn("❌ 𝐂ᴀɴᴄᴇʟ", callback_data=f"arc:uc_cancel:{chat_id}", style="danger")])
+    def _uc_lobby_kb(self, g: UndercoverGame) -> InlineKeyboardMarkup:
+        rows = [
+            [
+                _btn(f"🤝 𝐉ᴏɪɴ ({len(g.players)}/8)", callback_data="arc:uc:join", style="success"),
+                _btn("🚪 𝐋ᴇᴀᴠᴇ", callback_data="arc:uc:leave"),
+            ]
+        ]
+        if len(g.players) >= 3:
+            rows.append([_btn("🚀 𝐒ᴛᴀʀᴛ 𝐍ᴏᴡ", callback_data="arc:uc:start", style="primary")])
+        rows.append([_btn("🛑 𝐂ᴀɴᴄᴇʟ 𝐋ᴏʙʙʏ", callback_data="arc:uc:cancel", style="danger")])
         return InlineKeyboardMarkup(rows)
 
-    def _uc_clue_kb(self, chat_id: int) -> InlineKeyboardMarkup:
+    def _uc_clue_text(self, g: UndercoverGame, note: str = "") -> str:
+        alive_str = ", ".join(mention_html(uid, g.players[uid]) for uid in g.players if uid in g.alive)
+        elim_str = (
+            "\n💀 <b>Eliminated:</b> " + ", ".join(html.escape(g.players[uid]) for uid in g.eliminated)
+            if g.eliminated
+            else ""
+        )
+        prefix = f"{note}\n\n" if note else ""
+        return (
+            f"{prefix}"
+            f"🕵️ <b>{stylize_ego('UNDERCOVER')} — ROUND {g.round_num} (CLUE PHASE)</b>\n\n"
+            f"🟢 <b>Alive ({len(g.alive)}):</b> {alive_str}{elim_str}\n\n"
+            "1️⃣ Tap <b>🔐 Reveal My Word</b> (private popup only YOU can see).\n"
+            "2️⃣ Everyone gives a <b>1-line clue</b> in chat — don't say your word!\n"
+            "3️⃣ When ready, <b>any alive player</b> can tap <b>🗳️ Start Voting</b>."
+        )
+
+    def _uc_clue_kb(self) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([
-            [_btn("👁 𝐒ᴇᴇ 𝐌ʏ 𝐒ᴇᴄʀᴇᴛ 𝐖ᴏʀᴅ", callback_data=f"arc:uc_word:{chat_id}", style="primary")],
+            [_btn("🔐 𝐑ᴇᴠᴇᴀʟ 𝐌ʏ 𝐖ᴏʀᴅ", callback_data="arc:uc:word", style="primary")],
             [
-                _btn("🗳 𝐎ᴘᴇɴ 𝐕ᴏᴛɪɴɢ", callback_data=f"arc:uc_vote_open:{chat_id}", style="success"),
-                _btn("❌ 𝐄ɴᴅ 𝐆ᴀᴍᴇ", callback_data=f"arc:uc_cancel:{chat_id}", style="danger"),
+                _btn("🗳️ 𝐒ᴛᴀʀᴛ 𝐕ᴏᴛɪɴɢ", callback_data="arc:uc:openvote", style="success"),
+                _btn("🛑 𝐄ɴᴅ 𝐆ᴀᴍᴇ", callback_data="arc:uc:cancel", style="danger"),
             ],
         ])
 
-    def _uc_vote_kb(self, g) -> InlineKeyboardMarkup:
+    def _uc_vote_text(self, g: UndercoverGame) -> str:
+        voted = len(g.votes)
+        total = len(g.alive)
+        tally = "\n".join(
+            f"• {mention_html(uid, g.players[uid])} — <b>{sum(1 for v in g.votes.values() if v == uid)}</b> vote(s)"
+            for uid in g.players
+            if uid in g.alive
+        )
+        return (
+            f"🗳️ <b>{stylize_ego('UNDERCOVER')} — ROUND {g.round_num} VOTING</b>\n\n"
+            f"Votes cast: <b>{voted}/{total}</b>\n\n{tally}\n\n"
+            "<i>Tap the player you suspect! Any alive player can tally once ready.</i>"
+        )
+
+    def _uc_vote_kb(self, g: UndercoverGame) -> InlineKeyboardMarkup:
         rows = []
-        items = list(g.players.items())
+        items = [(uid, g.players[uid]) for uid in g.players if uid in g.alive]
         for i in range(0, len(items), 2):
-            row = []
-            for pid, pname in items[i : i + 2]:
-                v_cnt = sum(1 for t in g.votes.values() if t == pid)
-                label = f"{pname[:14]} ({v_cnt})" if v_cnt else pname[:16]
-                row.append(_btn(f"🎯 {label}", callback_data=f"arc:uc_v:{g.chat_id}:{pid}"))
+            row = [
+                _btn(f"🎯 {name[:14]}", callback_data=f"arc:uc:vote:{uid}", style="primary")
+                for uid, name in items[i : i + 2]
+            ]
             rows.append(row)
         rows.append([
-            _btn("⚖️ 𝐑ᴇᴠᴇᴀʟ 𝐈ᴍᴘᴏsᴛᴏʀ", callback_data=f"arc:uc_finish:{g.chat_id}", style="danger"),
-            _btn("👁 𝐌ʏ 𝐖ᴏʀᴅ", callback_data=f"arc:uc_word:{g.chat_id}", style="primary"),
+            _btn("🔐 𝐌ʏ 𝐖ᴏʀᴅ", callback_data="arc:uc:word"),
+            _btn("🏁 𝐓ᴀʟʟʏ 𝐕ᴏᴛᴇs", callback_data="arc:uc:tally", style="danger"),
         ])
         return InlineKeyboardMarkup(rows)
 
+    async def _uc_lobby_timer(self, chat_id: int, msg_id: int, bot) -> None:
+        try:
+            await asyncio.sleep(LOBBY_TIMEOUT_SECONDS)
+            g = self.undercover.get(chat_id)
+            if not g or g.phase != "lobby" or g.lobby_msg_id != msg_id:
+                return
+            if len(g.players) >= 3:
+                ok, _, started = self.undercover.start(chat_id)
+                if ok and started:
+                    try:
+                        await bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=msg_id,
+                            text=self._uc_clue_text(started, note="⏱️ <b>60s Lobby Timer Up — Auto-Starting Match!</b>"),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._uc_clue_kb(),
+                        )
+                    except BadRequest:
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=self._uc_clue_text(started, note="⏱️ <b>60s Lobby Timer Up — Auto-Starting Match!</b>"),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._uc_clue_kb(),
+                        )
+            else:
+                self.undercover.cancel(chat_id)
+                try:
+                    await bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=msg_id,
+                        text="⏱️ <b>Undercover Lobby Expired</b> (needed at least 3 players in 60s). Use /undercover to start again!",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+        except Exception as e:
+            logger.debug("Undercover timer error: %s", e)
+
     async def cmd_undercover(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        msg = update.message
-        chat = update.effective_chat
-        user = update.effective_user
-        if not msg or not chat or not user:
+        if not update.message or not update.effective_user or not update.effective_chat:
             return
-        if chat.type not in ("group", "supergroup"):
-            await msg.reply_text("🕵️ Undercover Impostor is a group party game (3–8 players). Run `/undercover` inside a group!")
+        if update.effective_chat.type == "private":
+            await update.message.reply_text("🕵️ Undercover is a multiplayer party game — add me to a group and run /undercover!")
             return
-        ok, info, g = self.undercover.create(chat.id, user.id, user.first_name or "Host")
+        u = update.effective_user
+        ok, msg, g = self.undercover.create(update.effective_chat.id, u.id, u.first_name or "Player")
         if not ok or not g:
-            await msg.reply_text(f"⚠️ {info}")
+            await update.message.reply_text(f"⚠️ {msg}")
             return
-        await msg.reply_text(
+        sent = await update.message.reply_text(
             self._uc_lobby_text(g),
             parse_mode=ParseMode.HTML,
-            reply_markup=self._uc_lobby_kb(chat.id, len(g.players)),
+            reply_markup=self._uc_lobby_kb(g),
         )
+        g.lobby_msg_id = sent.message_id
+        self._spawn(self._uc_lobby_timer(update.effective_chat.id, sent.message_id, context.bot))
 
     # ===================== 2. ROAST BATTLE ARENA =====================
 
+    async def _refund_battle(self, b) -> str:
+        refunded: list[str] = []
+        if b.staked_a:
+            await self._credit(b.challenger_id, b.challenger_name, b.bet_cents)
+            b.staked_a = False
+            refunded.append(mention_html(b.challenger_id, b.challenger_name))
+        if b.staked_b:
+            await self._credit(b.opponent_id, b.opponent_name, b.bet_cents)
+            b.staked_b = False
+            refunded.append(mention_html(b.opponent_id, b.opponent_name))
+        if not refunded:
+            return ""
+        return f"\n💰 <b>Full Refund:</b> {fmt_cents(b.bet_cents)} returned to {' &amp; '.join(refunded)}!"
+
     async def cmd_battle(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        msg = update.message
-        chat = update.effective_chat
-        user = update.effective_user
-        if not msg or not chat or not user:
+        if not update.message or not update.effective_user or not update.effective_chat:
             return
-        if chat.type not in ("group", "supergroup"):
-            await msg.reply_text("🎤 Roast Battle Arena is for groups! Reply to a friend with `/battle 100` in a group.")
+        if update.effective_chat.type == "private":
+            await update.message.reply_text("🎤 Roast Battle works in groups! Reply to someone's message with `/battle 100`.")
             return
-        if not msg.reply_to_message or not msg.reply_to_message.from_user:
-            await msg.reply_text("🎤 Reply to a friend's message with `/battle [bet]` (e.g. `/battle 100`) to challenge them!")
+        reply = update.message.reply_to_message
+        if not reply or not reply.from_user or reply.from_user.is_bot:
+            await update.message.reply_text(
+                "🎤 <b>How to start a Roast Battle:</b>\nReply to your rival's message with <code>/battle 100</code> (bet $50–$1,000).",
+                parse_mode=ParseMode.HTML,
+            )
             return
-        opp = msg.reply_to_message.from_user
-        if opp.id == user.id or opp.is_bot:
-            await msg.reply_text("🎤 Challenge a real human friend in the group!")
+        challenger = update.effective_user
+        opponent = reply.from_user
+        if challenger.id == opponent.id:
+            await update.message.reply_text("😂 Khud se roast battle ladoge kya? Kisi aur ko reply karo!")
             return
+
         bet_dollars = 100
-        if context.args and context.args[0].isdigit():
-            bet_dollars = max(50, min(1000, int(context.args[0])))
+        if context.args:
+            try:
+                bet_dollars = int(context.args[0].replace("$", "").strip())
+            except ValueError:
+                bet_dollars = 100
+        bet_dollars = max(50, min(1000, bet_dollars))
         bet_cents = bet_dollars * 100
 
-        acc = await self.game.get_or_create_account(user.id, user.first_name or "Fighter")
-        if acc.get("wallet_cents", 0) < bet_cents:
-            await msg.reply_text(f"💸 You need {fmt_cents(bet_cents)} in your Wallet to start this battle.")
+        acc = await self.game.get_or_create_account(challenger.id, challenger.first_name or "Fighter A")
+        if int(acc.get("wallet_cents", 0)) < bet_cents:
+            await update.message.reply_text(
+                f"💸 Not enough Wallet cash! You need {fmt_cents(bet_cents)} (you have {fmt_cents(int(acc.get('wallet_cents', 0)))})."
+            )
             return
 
-        ok, info, b = self.battles.create(
-            chat.id,
-            user.id,
-            user.first_name or "Fighter A",
-            opp.id,
-            opp.first_name or "Fighter B",
+        ok, msg, b = self.battle.create(
+            update.effective_chat.id,
+            challenger.id,
+            challenger.first_name or "Fighter A",
+            opponent.id,
+            opponent.first_name or "Fighter B",
             bet_cents,
         )
         if not ok or not b:
-            await msg.reply_text(f"⚠️ {info}")
+            await update.message.reply_text(f"⚠️ {msg}")
             return
 
         kb = InlineKeyboardMarkup([
             [
-                _btn(f"🔥 𝐀ᴄᴄᴇᴘᴛ ({fmt_cents(bet_cents)})", callback_data=f"arc:rb_acc:{chat.id}", style="success"),
-                _btn("❌ 𝐃ᴇᴄʟɪɴᴇ", callback_data=f"arc:rb_rej:{chat.id}", style="danger"),
+                _btn(f"🔥 𝐀ᴄᴄᴇᴘᴛ ({fmt_cents(bet_cents)})", callback_data="arc:bt:accept", style="success"),
+                _btn("🏃 𝐃ᴇᴄʟɪɴᴇ", callback_data="arc:bt:decline", style="danger"),
             ]
         ])
-        await msg.reply_text(
-            "🎤 <b>𝐑ᴏᴀsᴛ 𝐁ᴀᴛᴛʟᴇ 𝐂ʜᴀʟʟᴇɴɢᴇ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪</b>\n\n"
-            f"{mention_html(b.challenger_id, b.challenger_name)} challenged {mention_html(b.opponent_id, b.opponent_name)}!\n"
-            f"💰 Stake: <b>{fmt_cents(bet_cents)}</b> each  •  Prize Pool: <b>{fmt_cents(bet_cents * 2)}</b>\n\n"
-            "Rules: 2 roast lines each in chat → Group votes + Olivia AI judges the winner!",
+        await update.message.reply_text(
+            f"🎤 <b>{stylize_ego('ROAST BATTLE ARENA')}</b>\n\n"
+            f"⚔️ {mention_html(challenger.id, challenger.first_name or 'Fighter A')} challenged "
+            f"{mention_html(opponent.id, opponent.first_name or 'Fighter B')}!\n\n"
+            f"💰 <b>Stake:</b> {fmt_cents(bet_cents)} each (Pot: <b>{fmt_cents(bet_cents * 2)}</b>)\n"
+            f"🛡️ <i>Draw ya Cancel hone par dono ke paise 100% refund honge.</i>\n"
+            f"🔥 <b>Rules:</b> 2 roast lines each in chat → Group Vote + Olivia Judge!",
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
         )
 
-    def _rb_vote_text(self, b) -> str:
+    def _battle_vote_text(self, b) -> str:
         va = sum(1 for v in b.votes.values() if v == "a")
         vb = sum(1 for v in b.votes.values() if v == "b")
-        la = "\n".join(f"  {i}. “{html.escape(x)}”" for i, x in enumerate(b.lines_a, 1))
-        lb = "\n".join(f"  {i}. “{html.escape(x)}”" for i, x in enumerate(b.lines_b, 1))
+        la = "\n".join(f"  › {html.escape(x)}" for x in b.lines_a)
+        lb = "\n".join(f"  › {html.escape(x)}" for x in b.lines_b)
         return (
-            "🔥 <b>𝐑ᴏᴀsᴛ 𝐁ᴀᴛᴛʟᴇ — 𝐕ᴏᴛɪɴɢ 𝐎ᴘᴇɴ!</b>\n\n"
-            f"🥊 {mention_html(b.challenger_id, b.challenger_name)} (<b>{va}</b> votes):\n{la}\n\n"
-            f"🥊 {mention_html(b.opponent_id, b.opponent_name)} (<b>{vb}</b> votes):\n{lb}\n\n"
-            f"💰 Prize Pool: <b>{fmt_cents(b.bet_cents * 2)}</b>\n"
-            "Audience, tap below to vote! Tap <b>Judge & End</b> when ready."
+            f"🎤 <b>{stylize_ego('ROAST BATTLE')} — CROWD VOTING!</b>\n\n"
+            f"🔴 <b>{mention_html(b.challenger_id, b.challenger_name)}</b> ({va} votes):\n{la}\n\n"
+            f"🔵 <b>{mention_html(b.opponent_id, b.opponent_name)}</b> ({vb} votes):\n{lb}\n\n"
+            f"💰 <b>Pot:</b> {fmt_cents(b.bet_cents * 2)} (Draw = Full Refund)\n"
+            "<i>Group members, vote below! Tap Verdict when ready.</i>"
         )
 
-    def _rb_vote_kb(self, b) -> InlineKeyboardMarkup:
+    def _battle_vote_kb(self, b) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([
             [
-                _btn(f"🔥 Vote {b.challenger_name[:12]}", callback_data=f"arc:rb_v:{b.chat_id}:a", style="primary"),
-                _btn(f"🔥 Vote {b.opponent_name[:12]}", callback_data=f"arc:rb_v:{b.chat_id}:b", style="primary"),
+                _btn(f"🔴 {b.challenger_name[:12]}", callback_data="arc:bt:vote:a", style="primary"),
+                _btn(f"🔵 {b.opponent_name[:12]}", callback_data="arc:bt:vote:b", style="success"),
             ],
-            [_btn("⚖️ 𝐉ᴜᴅɢᴇ & 𝐄ɴᴅ 𝐁ᴀᴛᴛʟᴇ", callback_data=f"arc:rb_end:{b.chat_id}", style="success")],
+            [
+                _btn("⚖️ 𝐎ʟɪᴠɪᴀ 𝐕ᴇʀᴅɪᴄᴛ", callback_data="arc:bt:finish", style="danger"),
+                _btn("🛑 𝐂ᴀɴᴄᴇʟ & 𝐑ᴇғᴜɴᴅ", callback_data="arc:bt:cancel"),
+            ],
         ])
 
     # ===================== 3. OLIVIA HOTSEAT — DESI KBC =====================
 
-    def _kbc_text(self, g, extra_note: str = "") -> str:
-        cat, qtxt, opts, _, _ = self.kbc.current_question(g)
+    def _kbc_text(self, g, user_name: str, extra_note: str = "") -> str:
+        cat, qtext, opts, _, _ = self.kbc.current_question(g)
         prize = KBC_LADDER_CENTS[g.level]
-        safe_cash = self.kbc.earned_cents(g)
+        safe = self.kbc.earned_cents(g)
         letters = ("A", "B", "C", "D")
-        opt_lines = []
-        for idx, o in enumerate(opts):
-            if idx in g.hidden_opts:
-                opt_lines.append(f"<s>{letters[idx]}. {html.escape(o)}</s>")
-            else:
-                opt_lines.append(f"<b>{letters[idx]}.</b> {html.escape(o)}")
-        note = f"\n\n{extra_note}" if extra_note else ""
+        opt_lines = "\n".join(
+            f"  <b>{letters[i]}.</b> {'— <i>eliminated</i>' if i in g.hidden_opts else html.escape(opts[i])}"
+            for i in range(4)
+        )
+        note_block = f"\n\n{extra_note}" if extra_note else ""
         return (
-            f"💰 <b>𝐎ʟɪᴠɪᴀ 𝐇ᴏᴛsᴇᴀᴛ (𝐃ᴇsɪ 𝐊𝐁𝐂) — Q{g.level + 1}/10</b>\n"
-            f"🏷 {html.escape(cat)}  •  For <b>{fmt_cents(prize)}</b>  •  Locked: <b>{fmt_cents(safe_cash)}</b>\n"
-            "━━━━━━━━━━━━━━━\n"
-            f"❓ <b>{html.escape(qtxt)}</b>\n\n"
-            + "\n".join(opt_lines)
-            + note
+            f"🧠 <b>{stylize_ego('OLIVIA HOTSEAT')} — Q{g.level + 1}/10</b>\n"
+            f"👤 Player: <b>{html.escape(user_name)}</b> | 📚 {cat}\n"
+            f"💎 For: <b>{fmt_cents(prize)}</b> | 💼 Earned: <b>{fmt_cents(safe)}</b>\n\n"
+            f"<b>{html.escape(qtext)}</b>\n\n{opt_lines}{note_block}"
         )
 
     def _kbc_kb(self, g) -> InlineKeyboardMarkup:
+        uid = g.user_id
         letters = ("A", "B", "C", "D")
         row1, row2 = [], []
-        for idx in range(4):
-            if idx in g.hidden_opts:
+        for i in range(4):
+            if i in g.hidden_opts:
                 continue
-            btn = _btn(f"🔹 {letters[idx]}", callback_data=f"arc:kbc_a:{g.user_id}:{idx}", style="primary")
-            (row1 if idx < 2 else row2).append(btn)
+            b = _btn(f"🔹 {letters[i]}", callback_data=f"arc:kbc:ans:{uid}:{i}", style="primary")
+            (row1 if i < 2 else row2).append(b)
         rows = [r for r in (row1, row2) if r]
         life_row = []
         if not g.used_5050:
-            life_row.append(_btn("✂️ 50:50", callback_data=f"arc:kbc_l:{g.user_id}:5050"))
+            life_row.append(_btn("✂️ 50:50", callback_data=f"arc:kbc:5050:{uid}"))
         if not g.used_poll:
-            life_row.append(_btn("📊 𝐏ᴏʟʟ", callback_data=f"arc:kbc_l:{g.user_id}:poll"))
+            life_row.append(_btn("📊 𝐏ᴏʟʟ", callback_data=f"arc:kbc:poll:{uid}"))
         if not g.used_olivia:
-            life_row.append(_btn("💬 𝐀sᴋ 𝐎ʟɪᴠɪᴀ", callback_data=f"arc:kbc_l:{g.user_id}:olivia"))
+            life_row.append(_btn("💬 𝐀sᴋ 𝐎ʟɪᴠɪᴀ", callback_data=f"arc:kbc:ask:{uid}"))
         if life_row:
             rows.append(life_row)
         earned = self.kbc.earned_cents(g)
-        quit_label = f"💵 𝐐ᴜɪᴛ & 𝐓ᴀᴋᴇ {fmt_cents(earned)}" if earned > 0 else "🚪 𝐐ᴜɪᴛ 𝐆ᴀᴍᴇ"
-        rows.append([_btn(quit_label, callback_data=f"arc:kbc_q:{g.user_id}", style="success" if earned > 0 else "danger")])
+        quit_label = f"💰 𝐐ᴜɪᴛ & 𝐓ᴀᴋᴇ {fmt_cents(earned)}" if earned > 0 else "🛑 𝐐ᴜɪᴛ"
+        rows.append([_btn(quit_label, callback_data=f"arc:kbc:quit:{uid}", style="success" if earned > 0 else "danger")])
         return InlineKeyboardMarkup(rows)
 
     async def cmd_kbc(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        msg = update.message
-        chat = update.effective_chat
-        user = update.effective_user
-        if not msg or not chat or not user:
+        if not update.message or not update.effective_user or not update.effective_chat:
             return
-        g = self.kbc.start(user.id, chat.id)
-        await msg.reply_text(self._kbc_text(g), parse_mode=ParseMode.HTML, reply_markup=self._kbc_kb(g))
-
-    # ===================== 4. WORDSEEK (WORDLE) =====================
-
-    def _ws_board(self, g) -> str:
-        rows = [f"{grid}  <code>{w}</code>  <i>({html.escape(who[:14])})</i>" for w, grid, who in g.guesses]
-        body = "\n".join(rows) if rows else "<i>Type any 5-letter English word directly in chat to guess!</i>"
-        return (
-            f"🔤 <b>𝐖ᴏʀᴅ𝐒ᴇᴇᴋ — 𝐓ʀʏ {len(g.guesses)}/{g.max_tries}</b>\n\n"
-            f"{body}\n\n"
-            "🟩 Right spot  •  🟨 Wrong spot  •  ⬜ Not in word\n"
-            f"💰 Reward: <b>+{fmt_cents(WORDSEEK_WIN_CENTS)}</b> Wallet"
+        u = update.effective_user
+        g = self.kbc.start(u.id, update.effective_chat.id)
+        await update.message.reply_text(
+            self._kbc_text(g, u.first_name or "Player"),
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._kbc_kb(g),
         )
 
+    # ===================== 4. WORDSEEK (FREE + PAID CHALLENGE) =====================
+
+    def _ws_mode_text(self) -> str:
+        return (
+            f"🔤 <b>{stylize_ego('WORDSEEK')} — SELECT MODE</b>\n\n"
+            "Guess the secret <b>5-letter English word</b> in 6 tries!\n"
+            "🟩 Correct spot • 🟨 Wrong spot • ⬜ Not in word\n\n"
+            "🆓 <b>Normal Mode (Free):</b> Whole group plays — solver wins <b>+$150</b>\n"
+            "💎 <b>Paid Challenge (Solo):</b> Stake cash from Wallet — solve in 6 tries for <b>2.5x Payout!</b>\n"
+            "<i>Tip: You can also run <code>/ws 200</code> for a custom bet ($50–$2,000).</i>"
+        )
+
+    def _ws_mode_kb(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([
+            [_btn("🆓 𝐍ᴏʀᴍᴀʟ 𝐅ʀᴇᴇ (+$150)", callback_data="arc:ws:start:free:0", style="success")],
+            [
+                _btn("💎 $100 → $250", callback_data="arc:ws:start:paid:100", style="primary"),
+                _btn("🔥 $250 → $625", callback_data="arc:ws:start:paid:250", style="danger"),
+            ],
+            [_btn("👑 𝐇ɪɢʜ-𝐑ᴏʟʟᴇʀ $500 → $1,250", callback_data="arc:ws:start:paid:500", style="danger")],
+        ])
+
+    def _ws_text(self, g: WordSeekGame) -> str:
+        rows = [
+            f"{i + 1}. <code>{w}</code>  {grid}  <i>({html.escape(name)})</i>"
+            for i, (w, grid, name) in enumerate(g.guesses)
+        ]
+        board = "\n".join(rows) if rows else "<i>No guesses yet — send any 5-letter English word in chat!</i>"
+        mode_tag = (
+            f"💎 <b>Paid Challenge</b> ({mention_html(g.owner_id, g.owner_name)}) | Stake: <b>{fmt_cents(g.bet_cents)}</b> → Win <b>{fmt_cents(g.reward_cents)}</b>"
+            if g.mode == "paid"
+            else f"🆓 <b>Normal Mode</b> | Reward: <b>{fmt_cents(g.reward_cents)}</b>"
+        )
+        return (
+            f"🔤 <b>{stylize_ego('WORDSEEK')}</b> ({len(g.guesses)}/{g.max_tries})\n"
+            f"{mode_tag}\n\n"
+            f"{board}\n\n"
+            "🟩 Exact • 🟨 Present • ⬜ Absent"
+        )
+
+    def _ws_kb(self, g: WordSeekGame) -> InlineKeyboardMarkup:
+        cancel_lbl = "🛑 𝐂ᴀɴᴄᴇʟ (𝐑ᴇғᴜɴᴅ)" if (g.mode == "paid" and len(g.guesses) == 0) else "🛑 𝐆ɪᴠᴇ 𝐔ᴘ"
+        return InlineKeyboardMarkup([[_btn(cancel_lbl, callback_data="arc:ws:cancel", style="danger")]])
+
     async def cmd_wordseek(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        msg = update.message
-        chat = update.effective_chat
-        if not msg or not chat:
+        if not update.message or not update.effective_chat or not update.effective_user:
             return
-        created, g = self.wordseek.start(chat.id)
-        prefix = "" if created else "⚠️ A WordSeek puzzle is already active here!\n\n"
-        kb = InlineKeyboardMarkup([[_btn("❌ 𝐄ɴᴅ 𝐏ᴜᴢᴢʟᴇ", callback_data=f"arc:ws_end:{chat.id}", style="danger")]])
-        await msg.reply_text(prefix + self._ws_board(g), parse_mode=ParseMode.HTML, reply_markup=kb)
+        chat_id = update.effective_chat.id
+        u = update.effective_user
+
+        existing = self.wordseek.get(chat_id)
+        if existing:
+            await update.message.reply_text(
+                self._ws_text(existing),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._ws_kb(existing),
+            )
+            return
+
+        # Direct custom paid bet: /ws 200 or /wordseek 200 or /workseek 200
+        if context.args:
+            arg = context.args[0].replace("$", "").strip().lower()
+            if arg in ("free", "normal"):
+                _, g = self.wordseek.start(chat_id, mode="free")
+                await update.message.reply_text(self._ws_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ws_kb(g))
+                return
+            try:
+                bet_dollars = int(arg)
+                bet_dollars = max(50, min(2000, bet_dollars))
+                bet_cents = bet_dollars * 100
+                ok_pay, bal = await self._debit(u.id, u.first_name or "Player", bet_cents)
+                if not ok_pay:
+                    await update.message.reply_text(
+                        f"💸 Not enough Wallet cash! Need {fmt_cents(bet_cents)}, you have {fmt_cents(bal)}."
+                    )
+                    return
+                _, g = self.wordseek.start(
+                    chat_id,
+                    mode="paid",
+                    owner_id=u.id,
+                    owner_name=u.first_name or "Player",
+                    bet_cents=bet_cents,
+                )
+                await update.message.reply_text(self._ws_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ws_kb(g))
+                return
+            except ValueError:
+                pass
+
+        await update.message.reply_text(
+            self._ws_mode_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._ws_mode_kb(),
+        )
 
     # ===================== 5. CRIMSON RED-LIGHT VAULT =====================
 
-    def _rl_text(self, run, banner: str = "🟢 GREEN LIGHT! Dash forward or Cash Out now.") -> str:
-        track = "".join("🔴" if i == run.step else ("✅" if i < run.step else "▫️") for i in range(len(REDLIGHT_STEPS)))
-        next_mult = REDLIGHT_STEPS[run.step][0] if run.step < len(REDLIGHT_STEPS) else 10.0
+    def _rl_text(self, run, user_name: str, status_line: str = "") -> str:
+        bar = "".join("🟢" if i < run.step else "⬜" for i in range(len(REDLIGHT_STEPS)))
+        nxt = REDLIGHT_STEPS[run.step][0] if run.step < len(REDLIGHT_STEPS) else 10.0
+        extra = f"\n\n{status_line}" if status_line else ""
         return (
-            "🔴 <b>𝐂ʀɪᴍsᴏɴ 𝐑ᴇᴅ-𝐋ɪɢʜᴛ 𝐕ᴀᴜʟᴛ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪</b>\n\n"
-            f"Track: [{track}]  (Step {run.step}/{len(REDLIGHT_STEPS)})\n"
-            f"💰 Bet: <b>{fmt_cents(run.bet_cents)}</b>  •  Current: <b>{run.current_multiplier:.1f}x</b> ({fmt_cents(run.payout_cents)})\n"
-            f"⚡ Next Dash: <b>{next_mult:.1f}x</b>\n\n"
-            f"{banner}"
+            f"🚦 <b>{stylize_ego('CRIMSON RED-LIGHT VAULT')}</b>\n"
+            f"👤 Runner: <b>{html.escape(user_name)}</b>\n\n"
+            f"Track: {bar} ({run.step}/{len(REDLIGHT_STEPS)})\n"
+            f"💰 Bet: <b>{fmt_cents(run.bet_cents)}</b> | Current: <b>{run.current_multiplier:.1f}x ({fmt_cents(run.payout_cents)})</b>\n"
+            f"🎯 Next Step: <b>{nxt:.1f}x</b>{extra}"
         )
 
     def _rl_kb(self, run) -> InlineKeyboardMarkup:
-        rows = [[_btn("🟢 𝐃ᴀsʜ 𝐅ᴏʀᴡᴀʀᴅ", callback_data=f"arc:rl_dash:{run.user_id}", style="success")]]
+        uid = run.user_id
+        btns = [_btn("🏃 𝐃ᴀsʜ 𝐅ᴏʀᴡᴀʀᴅ", callback_data=f"arc:rl:dash:{uid}", style="danger")]
         if run.step > 0:
-            rows.append([_btn(f"💵 𝐂ᴀsʜ 𝐎ᴜᴛ {fmt_cents(run.payout_cents)}", callback_data=f"arc:rl_out:{run.user_id}", style="primary")])
-        return InlineKeyboardMarkup(rows)
+            btns.append(_btn(f"💰 𝐂ᴀsʜ 𝐎ᴜᴛ ({fmt_cents(run.payout_cents)})", callback_data=f"arc:rl:cash:{uid}", style="success"))
+        return InlineKeyboardMarkup([btns])
 
     async def cmd_redlight(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        msg = update.message
-        chat = update.effective_chat
-        user = update.effective_user
-        if not msg or not chat or not user:
+        if not update.message or not update.effective_user or not update.effective_chat:
             return
+        u = update.effective_user
         bet_dollars = 100
-        if context.args and context.args[0].isdigit():
-            bet_dollars = max(25, min(1000, int(context.args[0])))
+        if context.args:
+            try:
+                bet_dollars = int(context.args[0].replace("$", "").strip())
+            except ValueError:
+                bet_dollars = 100
+        bet_dollars = max(50, min(2000, bet_dollars))
         bet_cents = bet_dollars * 100
-        acc = await self.game.get_or_create_account(user.id, user.first_name or "Player")
-        if acc.get("wallet_cents", 0) < bet_cents:
-            await msg.reply_text(f"💸 Insufficient Wallet balance! You need {fmt_cents(bet_cents)} (try `/redlight 50` or `/daily`).")
+
+        ok_pay, bal = await self._debit(u.id, u.first_name or "Player", bet_cents)
+        if not ok_pay:
+            await update.message.reply_text(
+                f"💸 Not enough Wallet cash! Need {fmt_cents(bet_cents)}, you have {fmt_cents(bal)}."
+            )
             return
-        await self._credit_wallet(user.id, user.first_name or "Player", -bet_cents)
-        run = self.redlight.start(user.id, chat.id, bet_cents)
-        await msg.reply_text(self._rl_text(run), parse_mode=ParseMode.HTML, reply_markup=self._rl_kb(run))
+
+        run = self.redlight.start(u.id, update.effective_chat.id, bet_cents)
+        await update.message.reply_text(
+            self._rl_text(run, u.first_name or "Player", "🟢 Green Light! Dash forward or Cash Out anytime after Step 1."),
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._rl_kb(run),
+        )
+
+    # ===================== 6. OLIVIA UNO =====================
+
+    def _uno_lobby_text(self, g: UnoGame) -> str:
+        plist = "\n".join(
+            f"  {i + 1}. {mention_html(uid, name)}"
+            for i, (uid, name) in enumerate(g.players.items())
+        )
+        return (
+            f"🃏 <b>{stylize_ego('OLIVIA UNO')} — LOBBY</b>\n\n"
+            f"👥 <b>Players ({len(g.players)}/6):</b>\n{plist}\n\n"
+            f"⏱️ <b>Join Window:</b> 60 seconds (auto-starts at 2+ players)\n"
+            f"💰 <b>Winner Reward:</b> +{fmt_cents(UNO_WIN_REWARD)} Wallet\n\n"
+            "<i>Tap Join below! Any joined player can start once 2+ join.</i>"
+        )
+
+    def _uno_lobby_kb(self, g: UnoGame) -> InlineKeyboardMarkup:
+        rows = [[_btn(f"🤝 𝐉ᴏɪɴ 𝐔𝐍𝐎 ({len(g.players)}/6)", callback_data="arc:uno:join", style="success")]]
+        if len(g.players) >= 2:
+            rows.append([_btn("🚀 𝐒ᴛᴀʀᴛ 𝐔𝐍𝐎", callback_data="arc:uno:start", style="primary")])
+        rows.append([_btn("🛑 𝐂ᴀɴᴄᴇʟ", callback_data="arc:uno:cancel", style="danger")])
+        return InlineKeyboardMarkup(rows)
+
+    def _uno_board_text(self, g: UnoGame) -> str:
+        dir_arrow = "➡️ Clockwise" if g.direction == 1 else "⬅️ Reverse"
+        cur_uid = g.current_uid
+        players_lines = []
+        for uid in g.order:
+            cnt = len(g.hands.get(uid, []))
+            marker = "👉 " if uid == cur_uid else "   "
+            uno_badge = " 🔥<b>UNO!</b>" if cnt == 1 else ""
+            players_lines.append(f"{marker}{mention_html(uid, g.players[uid])} — <b>{cnt}</b> 🃏{uno_badge}")
+        return (
+            f"🃏 <b>{stylize_ego('OLIVIA UNO')}</b> ({dir_arrow})\n\n"
+            f"🎴 <b>Top Card:</b> {fmt_uno_card(g.top_card)}  |  <b>Active Color:</b> {UNO_COLOR_EMOJI[g.active_color]} {UNO_COLOR_NAME[g.active_color]}\n"
+            f"📢 <i>{html.escape(g.last_action)}</i>\n\n"
+            + "\n".join(players_lines)
+            + f"\n\n🎯 <b>Turn:</b> {mention_html(cur_uid, g.players[cur_uid])}\n"
+            "<i>Tap <b>My Cards</b> to peek privately, tap <b>Auto-Play</b> / <b>Draw</b>, or type a card code (e.g. <code>R7</code>, <code>B+2</code>, <code>W Red</code>).</i>"
+        )
+
+    def _uno_board_kb(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([
+            [
+                _btn("👀 𝐌ʏ 𝐂ᴀʀᴅs", callback_data="arc:uno:hand", style="primary"),
+                _btn("⚡ 𝐀ᴜᴛᴏ-𝐏ʟᴀʏ", callback_data="arc:uno:auto", style="success"),
+            ],
+            [
+                _btn("📥 𝐃ʀᴀᴡ 𝐂ᴀʀᴅ", callback_data="arc:uno:draw"),
+                _btn("🛑 𝐄ɴᴅ 𝐌ᴀᴛᴄʜ", callback_data="arc:uno:cancel", style="danger"),
+            ],
+        ])
+
+    async def _uno_lobby_timer(self, chat_id: int, msg_id: int, bot) -> None:
+        try:
+            await asyncio.sleep(LOBBY_TIMEOUT_SECONDS)
+            g = self.uno.get(chat_id)
+            if not g or g.phase != "lobby" or g.lobby_msg_id != msg_id:
+                return
+            if len(g.players) >= 2:
+                ok, _, started = self.uno.start(chat_id)
+                if ok and started:
+                    try:
+                        await bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=msg_id,
+                            text=self._uno_board_text(started),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._uno_board_kb(),
+                        )
+                    except BadRequest:
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=self._uno_board_text(started),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._uno_board_kb(),
+                        )
+            else:
+                self.uno.cancel(chat_id)
+                try:
+                    await bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=msg_id,
+                        text="⏱️ <b>UNO Lobby Expired</b> (need at least 2 players in 60s). Use /uno to start again!",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+        except Exception as e:
+            logger.debug("UNO timer error: %s", e)
+
+    async def cmd_uno(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not update.effective_user or not update.effective_chat:
+            return
+        if update.effective_chat.type == "private":
+            await update.message.reply_text("🃏 UNO is a multiplayer group game — add me to a group and run /uno!")
+            return
+        u = update.effective_user
+        ok, msg, g = self.uno.create(update.effective_chat.id, u.id, u.first_name or "Player")
+        if not ok or not g:
+            await update.message.reply_text(f"⚠️ {msg}")
+            return
+        sent = await update.message.reply_text(
+            self._uno_lobby_text(g),
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._uno_lobby_kb(g),
+        )
+        g.lobby_msg_id = sent.message_id
+        self._spawn(self._uno_lobby_timer(update.effective_chat.id, sent.message_id, context.bot))
+
+    # ===================== 7. OLIVIA LUDO =====================
+
+    def _ludo_lobby_text(self, g: LudoGame) -> str:
+        plist = "\n".join(
+            f"  {i + 1}. {mention_html(uid, name)}"
+            for i, (uid, name) in enumerate(g.players.items())
+        )
+        return (
+            f"🎲 <b>{stylize_ego('OLIVIA LUDO')} — LOBBY</b>\n\n"
+            f"👥 <b>Players ({len(g.players)}/4):</b>\n{plist}\n\n"
+            f"⏱️ <b>Join Window:</b> 60 seconds (auto-starts at 2+ players)\n"
+            f"💰 <b>Winner Reward:</b> +{fmt_cents(LUDO_WIN_REWARD)} Wallet\n\n"
+            "<i>Tap Join below! Roll 6 or Capture a rival for a Bonus Roll!</i>"
+        )
+
+    def _ludo_lobby_kb(self, g: LudoGame) -> InlineKeyboardMarkup:
+        rows = [[_btn(f"🤝 𝐉ᴏɪɴ 𝐋ᴜᴅᴏ ({len(g.players)}/4)", callback_data="arc:ludo:join", style="success")]]
+        if len(g.players) >= 2:
+            rows.append([_btn("🚀 𝐒ᴛᴀʀᴛ 𝐋ᴜᴅᴏ", callback_data="arc:ludo:start", style="primary")])
+        rows.append([_btn("🛑 𝐂ᴀɴᴄᴇʟ", callback_data="arc:ludo:cancel", style="danger")])
+        return InlineKeyboardMarkup(rows)
+
+    def _ludo_board_text(self, g: LudoGame) -> str:
+        cur_uid = g.current_uid
+        rows = []
+        for uid in g.order:
+            pos = g.positions.get(uid, 0)
+            col = g.colors.get(uid, "🔴")
+            filled = int(round((pos / LUDO_TRACK_LEN) * 10))
+            bar = "▰" * filled + "▱" * (10 - filled)
+            marker = "👉 " if uid == cur_uid else "   "
+            rows.append(f"{marker}{col} {mention_html(uid, g.players[uid])}: <code>[{bar}]</code> <b>{pos}/{LUDO_TRACK_LEN}</b>")
+        return (
+            f"🎲 <b>{stylize_ego('OLIVIA LUDO')} — LIVE RACE</b>\n"
+            f"⭐ Safe Tiles: 7, 14, 21 | 🏠 Finish: {LUDO_TRACK_LEN}\n\n"
+            + "\n".join(rows)
+            + f"\n\n📢 <i>{html.escape(g.last_action)}</i>\n"
+            f"🎯 <b>Turn:</b> {g.colors.get(cur_uid, '🎲')} {mention_html(cur_uid, g.players[cur_uid])}"
+        )
+
+    def _ludo_board_kb(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([
+            [
+                _btn("🎲 𝐑ᴏʟʟ 𝐃ɪᴄᴇ", callback_data="arc:ludo:roll", style="success"),
+                _btn("🛑 𝐄ɴᴅ 𝐌ᴀᴛᴄʜ", callback_data="arc:ludo:cancel", style="danger"),
+            ]
+        ])
+
+    async def _ludo_lobby_timer(self, chat_id: int, msg_id: int, bot) -> None:
+        try:
+            await asyncio.sleep(LOBBY_TIMEOUT_SECONDS)
+            g = self.ludo.get(chat_id)
+            if not g or g.phase != "lobby" or g.lobby_msg_id != msg_id:
+                return
+            if len(g.players) >= 2:
+                ok, _, started = self.ludo.start(chat_id)
+                if ok and started:
+                    try:
+                        await bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=msg_id,
+                            text=self._ludo_board_text(started),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._ludo_board_kb(),
+                        )
+                    except BadRequest:
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=self._ludo_board_text(started),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._ludo_board_kb(),
+                        )
+            else:
+                self.ludo.cancel(chat_id)
+                try:
+                    await bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=msg_id,
+                        text="⏱️ <b>Ludo Lobby Expired</b> (need at least 2 players in 60s). Use /ludo to start again!",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+        except Exception as e:
+            logger.debug("Ludo timer error: %s", e)
+
+    async def cmd_ludo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not update.effective_user or not update.effective_chat:
+            return
+        if update.effective_chat.type == "private":
+            await update.message.reply_text("🎲 Ludo is a multiplayer group game — add me to a group and run /ludo!")
+            return
+        u = update.effective_user
+        ok, msg, g = self.ludo.create(update.effective_chat.id, u.id, u.first_name or "Player")
+        if not ok or not g:
+            await update.message.reply_text(f"⚠️ {msg}")
+            return
+        sent = await update.message.reply_text(
+            self._ludo_lobby_text(g),
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._ludo_lobby_kb(g),
+        )
+        g.lobby_msg_id = sent.message_id
+        self._spawn(self._ludo_lobby_timer(update.effective_chat.id, sent.message_id, context.bot))
 
     # ===================== PASSIVE CHAT INPUT INTERCEPTOR =====================
 
-    async def consume_active_game_input(self, update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
-        """Intercept active WordSeek guesses & Roast Battle lines cleanly before AI chat runs."""
-        msg = update.message
-        chat = update.effective_chat
-        user = update.effective_user
-        if not msg or not chat or not user:
+    async def consume_active_game_input(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, text: str | None = None
+    ) -> bool:
+        """Intercept chat lines for active Roast Battle, WordSeek, or UNO turns. Returns True if consumed."""
+        if not update.message or not update.effective_user or not update.effective_chat:
             return False
+        text = (text if text is not None else (update.message.text or "")).strip()
+        if not text or text.startswith("/"):
+            return False
+        chat_id = update.effective_chat.id
+        u = update.effective_user
 
-        # 1. Active Roast Battle fighter line
-        b = self.battles.get(chat.id)
-        if b and b.phase == "active" and user.id in (b.challenger_id, b.opponent_id):
-            accepted, ready, b = self.battles.add_roast_line(chat.id, user.id, text)
+        # 1. Active Roast Battle line capture
+        b = self.battle.get(chat_id)
+        if b and b.phase == "active" and u.id in (b.challenger_id, b.opponent_id):
+            accepted, ready, b = self.battle.add_roast_line(chat_id, u.id, text)
             if accepted and b:
                 if ready:
-                    await msg.reply_text(self._rb_vote_text(b), parse_mode=ParseMode.HTML, reply_markup=self._rb_vote_kb(b))
-                else:
-                    rem_a = 2 - len(b.lines_a)
-                    rem_b = 2 - len(b.lines_b)
-                    await msg.reply_text(
-                        f"🎤 Roast locked! Remaining lines — {html.escape(b.challenger_name)}: <b>{rem_a}</b> | {html.escape(b.opponent_name)}: <b>{rem_b}</b>",
+                    await update.message.reply_text(
+                        self._battle_vote_text(b),
                         parse_mode=ParseMode.HTML,
+                        reply_markup=self._battle_vote_kb(b),
+                    )
+                else:
+                    await update.message.reply_text(
+                        f"🔥 Roast locked! ({b.challenger_name}: {len(b.lines_a)}/2 | {b.opponent_name}: {len(b.lines_b)}/2)"
                     )
                 return True
 
         # 2. Active WordSeek 5-letter guess
-        ws = self.wordseek.get(chat.id)
-        clean = (text or "").strip()
-        if ws and len(clean) == 5 and clean.isalpha():
-            status, g = self.wordseek.submit(chat.id, clean, user.first_name or "Player")
+        ws = self.wordseek.get(chat_id)
+        if ws and len(text) == 5 and text.isalpha():
+            status, g = self.wordseek.submit(chat_id, text, u.first_name or "Player", guesser_id=u.id)
+            if status == "not_owner" and g:
+                await update.message.reply_text(
+                    f"🔒 This is a <b>Paid Challenge</b> by {mention_html(g.owner_id, g.owner_name)}! Only they can guess this round.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
             if status == "dup":
-                await msg.reply_text("⚠️ That word was already tried — guess a different 5-letter word!")
+                await update.message.reply_text("⚠️ That 5-letter word was already guessed! Try another.")
                 return True
             if status == "playing" and g:
-                kb = InlineKeyboardMarkup([[_btn("❌ 𝐄ɴᴅ 𝐏ᴜᴢᴢʟᴇ", callback_data=f"arc:ws_end:{chat.id}", style="danger")]])
-                await msg.reply_text(self._ws_board(g), parse_mode=ParseMode.HTML, reply_markup=kb)
+                await update.message.reply_text(
+                    self._ws_text(g),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._ws_kb(g),
+                )
                 return True
             if status == "won" and g:
-                await self._credit_wallet(user.id, user.first_name or "Player", WORDSEEK_WIN_CENTS)
-                await msg.reply_text(
-                    f"🎉 <b>𝐖ᴏʀᴅ𝐒ᴇᴇᴋ 𝐒ᴏʟᴠᴇᴅ!</b>\n\n"
-                    f"{self._ws_board(g)}\n\n"
-                    f"🏆 Winner: {mention_html(user.id, user.first_name or 'Player')} earned <b>+{fmt_cents(WORDSEEK_WIN_CENTS)}</b>!",
+                reward = g.reward_cents
+                await self._credit(u.id, u.first_name or "Player", reward)
+                mode_lbl = "Paid Challenge (2.5x)" if g.mode == "paid" else "Normal Mode"
+                await update.message.reply_text(
+                    f"🏆 <b>{stylize_ego('WORDSEEK SOLVED!')}</b> ({mode_lbl})\n\n"
+                    f"🎉 {mention_html(u.id, u.first_name or 'Player')} cracked <code>{g.secret}</code> in <b>{len(g.guesses)}/6</b> tries!\n"
+                    f"💰 Won <b>+{fmt_cents(reward)}</b> Wallet!",
                     parse_mode=ParseMode.HTML,
                 )
                 return True
             if status == "lost" and g:
-                await msg.reply_text(
-                    f"💀 <b>𝐖ᴏʀᴅ𝐒ᴇᴇᴋ 𝐎ᴠᴇʀ!</b>\n\n"
-                    f"{self._ws_board(g)}\n\n"
-                    f"🔑 Secret Word was: <b><code>{g.secret}</code></b>",
+                lost_note = f"\n💸 Stake lost: <b>{fmt_cents(g.bet_cents)}</b>." if g.mode == "paid" else ""
+                await update.message.reply_text(
+                    f"💀 <b>{stylize_ego('WORDSEEK OVER')}</b> — Out of tries!\n\n"
+                    f"The secret word was <code>{g.secret}</code>.{lost_note}\n"
+                    "Start a fresh round with /wordseek or /ws!",
                     parse_mode=ParseMode.HTML,
+                )
+                return True
+
+        # 3. Active UNO chat shortcut (e.g. R7, B+2, GSkip, W Red, W4 Blue)
+        ug = self.uno.get(chat_id)
+        if ug and ug.phase == "active" and u.id == ug.current_uid:
+            ustatus, umsg, ug2 = self.uno.parse_and_play(chat_id, u.id, text)
+            if ustatus == "err":
+                await update.message.reply_text(f"⚠️ {umsg}")
+                return True
+            if ustatus == "won" and ug2:
+                await self._credit(u.id, u.first_name or "Player", UNO_WIN_REWARD)
+                await update.message.reply_text(
+                    f"🏆 <b>{stylize_ego('OLIVIA UNO CHAMPION!')}</b>\n\n"
+                    f"🎉 {mention_html(u.id, u.first_name or 'Player')} emptied their hand and won <b>+{fmt_cents(UNO_WIN_REWARD)}</b> Wallet!\n"
+                    f"🎴 Final Play: <i>{html.escape(umsg)}</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+            if ustatus == "played" and ug2:
+                await update.message.reply_text(
+                    self._uno_board_text(ug2),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._uno_board_kb(),
                 )
                 return True
 
@@ -427,387 +905,885 @@ class ArcadeHandlers:
     # ===================== CALLBACK ROUTER (arc:*) =====================
 
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        query = update.callback_query
-        if not query or not query.data or not query.data.startswith("arc:"):
+        q = update.callback_query
+        if not q or not q.data or not q.data.startswith("arc:"):
             return
-        user = query.from_user
-        uid = user.id
-        uname = user.first_name or "Player"
-        parts = query.data.split(":")
-        act = parts[1] if len(parts) > 1 else ""
-        chat = query.message.chat if query.message else None
-        chat_id = chat.id if chat else uid
-
-        # Quick launch buttons from /games hub
-        if act == "launch":
-            game_id = parts[2] if len(parts) > 2 else ""
-            await query.answer()
-            if not query.message:
-                return
-            if game_id == "undercover":
-                if not chat or chat.type not in ("group", "supergroup"):
-                    await query.message.reply_text("🕵️ Run `/undercover` inside a group chat (3–8 players)!")
-                    return
-                ok, info, g = self.undercover.create(chat.id, uid, uname)
-                if not ok or not g:
-                    await query.message.reply_text(f"⚠️ {info}")
-                    return
-                await query.message.reply_text(self._uc_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uc_lobby_kb(chat.id, len(g.players)))
-            elif game_id == "battle":
-                await query.message.reply_text("🎤 Reply to any friend's message in a group with `/battle 100` to challenge them!")
-            elif game_id == "kbc":
-                g = self.kbc.start(uid, chat_id)
-                await query.message.reply_text(self._kbc_text(g), parse_mode=ParseMode.HTML, reply_markup=self._kbc_kb(g))
-            elif game_id == "wordseek":
-                created, g = self.wordseek.start(chat_id)
-                kb = InlineKeyboardMarkup([[_btn("❌ 𝐄ɴᴅ 𝐏ᴜᴢᴢʟᴇ", callback_data=f"arc:ws_end:{chat_id}", style="danger")]])
-                await query.message.reply_text(self._ws_board(g), parse_mode=ParseMode.HTML, reply_markup=kb)
-            elif game_id == "redlight":
-                bet_cents = 10_000
-                acc = await self.game.get_or_create_account(uid, uname)
-                if acc.get("wallet_cents", 0) < bet_cents:
-                    await query.message.reply_text("💸 Need $100 in your Wallet (or use `/redlight 50`).")
-                    return
-                await self._credit_wallet(uid, uname, -bet_cents)
-                run = self.redlight.start(uid, chat_id, bet_cents)
-                await query.message.reply_text(self._rl_text(run), parse_mode=ParseMode.HTML, reply_markup=self._rl_kb(run))
+        u = q.from_user
+        chat = q.message.chat if q.message else None
+        if not chat:
+            await q.answer()
             return
+        parts = q.data.split(":")
+        section = parts[1] if len(parts) > 1 else ""
 
-        # --- Undercover callbacks ---
-        if act == "uc_join":
-            cid = int(parts[2])
-            ok, info, g = self.undercover.join(cid, uid, uname)
-            await query.answer(info, show_alert=not ok)
-            if ok and g:
-                await _edit_safe(query, self._uc_lobby_text(g), reply_markup=self._uc_lobby_kb(cid, len(g.players)))
-            return
-
-        if act == "uc_start":
-            cid = int(parts[2])
-            g_cur = self.undercover.get(cid)
-            if not g_cur:
-                await query.answer("Lobby expired.", show_alert=True)
-                return
-            if uid != g_cur.creator_id and not self._is_owner(uid):
-                await query.answer("Only the Host can start the match!", show_alert=True)
-                return
-            ok, info, g = self.undercover.start(cid)
-            await query.answer(info, show_alert=not ok)
-            if ok and g:
-                plist = ", ".join(mention_html(p, n) for p, n in g.players.items())
-                await _edit_safe(
-                    query,
-                    "🕵️ <b>𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ 𝐈ᴍᴘᴏsᴛᴏʀ — 𝐂ʟᴜᴇ 𝐑ᴏᴜɴᴅ!</b>\n\n"
-                    f"Players ({len(g.players)}): {plist}\n\n"
-                    "1. Tap <b>See My Secret Word</b> below (private popup).\n"
-                    "2. Give 1 subtle clue in chat without saying your word!\n"
-                    "3. When everyone gives clues, Host taps <b>Open Voting</b>.",
-                    reply_markup=self._uc_clue_kb(cid),
-                )
-            return
-
-        if act == "uc_word":
-            cid = int(parts[2])
-            w = self.undercover.word_for(cid, uid)
-            if not w:
-                await query.answer("You are not in this Undercover match!", show_alert=True)
-            else:
-                await query.answer(f"🤫 Your secret word is:\n\n{w.upper()}\n\nGive clues without saying it!", show_alert=True)
-            return
-
-        if act == "uc_vote_open":
-            cid = int(parts[2])
-            g_cur = self.undercover.get(cid)
-            if not g_cur or (uid != g_cur.creator_id and not self._is_owner(uid)):
-                await query.answer("Only the Host can open voting!", show_alert=True)
-                return
-            g = self.undercover.open_vote(cid)
-            if g:
-                await query.answer("Voting opened!")
-                await _edit_safe(
-                    query,
-                    "🗳 <b>𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ — 𝐕ᴏᴛᴇ 𝐓ʜᴇ 𝐈ᴍᴘᴏsᴛᴏʀ!</b>\n\n"
-                    "Who had the fake word? Tap a player below to vote, then Host taps <b>Reveal Impostor</b>.",
-                    reply_markup=self._uc_vote_kb(g),
-                )
-            return
-
-        if act == "uc_v":
-            cid, tid = int(parts[2]), int(parts[3])
-            ok, info, g = self.undercover.cast_vote(cid, uid, tid)
-            await query.answer(info, show_alert=not ok)
-            if ok and g:
-                await _edit_safe(
-                    query,
-                    f"🗳 <b>𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ — 𝐕ᴏᴛɪɴɢ ({len(g.votes)}/{len(g.players)} voted)</b>\n\n"
-                    "Tap a player below to vote, then Host taps <b>Reveal Impostor</b>.",
-                    reply_markup=self._uc_vote_kb(g),
-                )
-            return
-
-        if act == "uc_finish":
-            cid = int(parts[2])
-            g_cur = self.undercover.get(cid)
-            if not g_cur or (uid != g_cur.creator_id and not self._is_owner(uid)):
-                await query.answer("Only the Host can reveal the result!", show_alert=True)
-                return
-            res = self.undercover.finish(cid)
-            if not res:
-                return
-            await query.answer()
-            imp_tag = mention_html(res["impostor_id"], res["impostor_name"])
-            if res["caught"]:
-                for pid, pname in res["players"].items():
-                    if pid != res["impostor_id"]:
-                        await self._credit_wallet(pid, pname, UNDERCOVER_WIN_CENTS)
-                verdict = (
-                    f"🎉 <b>𝐈ᴍᴘᴏsᴛᴏʀ 𝐂ᴀᴜɢʜᴛ!</b>\n"
-                    f"Every civilian earned <b>+{fmt_cents(UNDERCOVER_WIN_CENTS)}</b> Wallet!"
-                )
-            else:
-                await self._credit_wallet(res["impostor_id"], res["impostor_name"], UNDERCOVER_IMP_WIN_CENTS)
-                verdict = (
-                    f"😈 <b>𝐈ᴍᴘᴏsᴛᴏʀ 𝐄sᴄᴀᴘᴇᴅ!</b>\n"
-                    f"{imp_tag} fooled everyone and won <b>+{fmt_cents(UNDERCOVER_IMP_WIN_CENTS)}</b> Wallet!"
-                )
-            await _edit_safe(
-                query,
-                f"🕵️ <b>𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ 𝐑ᴇsᴜʟᴛ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪</b>\n\n"
-                f"🎭 Impostor: {imp_tag}\n"
-                f"🟢 Civilian Word: <b>{html.escape(res['civilian_word'])}</b>\n"
-                f"🔴 Impostor Word: <b>{html.escape(res['impostor_word'])}</b>\n\n"
-                f"{verdict}",
-            )
-            return
-
-        if act == "uc_cancel":
-            cid = int(parts[2])
-            g_cur = self.undercover.get(cid)
-            if g_cur and uid != g_cur.creator_id and not self._is_owner(uid):
-                await query.answer("Only the Host can cancel!", show_alert=True)
-                return
-            self.undercover.cancel(cid)
-            await query.answer("Cancelled.")
-            await _edit_safe(query, "🕵️ Undercover game cancelled.")
-            return
-
-        # --- Roast Battle callbacks ---
-        if act == "rb_acc":
-            cid = int(parts[2])
-            b = self.battles.get(cid)
-            if not b or b.phase != "invite":
-                await query.answer("Challenge expired.", show_alert=True)
-                return
-            if uid != b.opponent_id:
-                await query.answer("Only the challenged player can accept!", show_alert=True)
-                return
-            acc_a = await self.game.get_or_create_account(b.challenger_id, b.challenger_name)
-            acc_b = await self.game.get_or_create_account(b.opponent_id, b.opponent_name)
-            if acc_a.get("wallet_cents", 0) < b.bet_cents or acc_b.get("wallet_cents", 0) < b.bet_cents:
-                self.battles.cancel(cid)
-                await _edit_safe(query, "💸 One of the fighters does not have enough Wallet cash. Battle cancelled.")
-                return
-            await self._credit_wallet(b.challenger_id, b.challenger_name, -b.bet_cents)
-            await self._credit_wallet(b.opponent_id, b.opponent_name, -b.bet_cents)
-            self.battles.accept(cid)
-            await query.answer("🔥 Battle ON!")
-            await _edit_safe(
-                query,
-                "🔥 <b>𝐑ᴏᴀsᴛ 𝐁ᴀᴛᴛʟᴇ 𝐋ɪᴠᴇ!</b>\n\n"
-                f"{mention_html(b.challenger_id, b.challenger_name)} vs {mention_html(b.opponent_id, b.opponent_name)}\n"
-                f"💰 Prize Pool: <b>{fmt_cents(b.bet_cents * 2)}</b>\n\n"
-                "Both fighters: drop your <b>2 best roast lines</b> right here in the chat! Group voting opens automatically once both send 2 lines.",
-            )
-            return
-
-        if act == "rb_rej":
-            cid = int(parts[2])
-            b = self.battles.get(cid)
-            if b and uid not in (b.challenger_id, b.opponent_id) and not self._is_owner(uid):
-                await query.answer("Only the fighters can cancel!", show_alert=True)
-                return
-            self.battles.cancel(cid)
-            await query.answer("Declined.")
-            await _edit_safe(query, "🎤 Roast Battle declined.")
-            return
-
-        if act == "rb_v":
-            cid, side = int(parts[2]), parts[3]
-            ok, info, b = self.battles.vote(cid, uid, side)
-            await query.answer(info, show_alert=not ok)
-            if ok and b:
-                await _edit_safe(query, self._rb_vote_text(b), reply_markup=self._rb_vote_kb(b))
-            return
-
-        if act == "rb_end":
-            cid = int(parts[2])
-            res = self.battles.finish(cid)
-            if not res:
-                await query.answer("Battle already ended.", show_alert=True)
-                return
-            await query.answer("Judging...")
-            b = res["battle"]
-            pot = res["pot_cents"]
-            if res["winner"] == "tie":
-                await self._credit_wallet(b.challenger_id, b.challenger_name, b.bet_cents)
-                await self._credit_wallet(b.opponent_id, b.opponent_name, b.bet_cents)
-                w_line = f"🤝 <b>IT'S A TIE!</b> ({res['votes_a']}–{res['votes_b']}) — Both stakes refunded."
-            elif res["winner"] == "a":
-                await self._credit_wallet(b.challenger_id, b.challenger_name, pot)
-                w_line = f"🏆 <b>WINNER:</b> {mention_html(b.challenger_id, b.challenger_name)} ({res['votes_a']}–{res['votes_b']}) won <b>+{fmt_cents(pot)}</b>!"
-            else:
-                await self._credit_wallet(b.opponent_id, b.opponent_name, pot)
-                w_line = f"🏆 <b>WINNER:</b> {mention_html(b.opponent_id, b.opponent_name)} ({res['votes_b']}–{res['votes_a']}) won <b>+{fmt_cents(pot)}</b>!"
-
-            olivia_comment = ""
+        # --- Arcade Hub & Economy Bridge ---
+        if section == "hub":
+            await q.answer()
             try:
-                resp = await self.router.generate(
-                    system_prompt="You are Olivia, a witty 21-year-old Indian girl judging a friendly group roast battle. Give ONE super short, funny Hinglish judge remark (max 15 words, 1 emoji like 😭😂 or 🌚).",
-                    history=[],
-                    user_message=f"{b.challenger_name} said: {b.lines_a}\n{b.opponent_name} said: {b.lines_b}\nWinner: {res['winner']}",
+                await q.message.reply_text(
+                    self._hub_text(),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._hub_kb(),
                 )
-                if resp and resp.text:
-                    olivia_comment = f"\n\n💬 <b>Judge Olivia:</b> {html.escape(resp.text.strip()[:160])}"
-            except Exception:
+            except BadRequest:
                 pass
-            await _edit_safe(query, f"🎤 <b>𝐑ᴏᴀsᴛ 𝐁ᴀᴛᴛʟᴇ 𝐕ᴇʀᴅɪᴄᴛ</b>\n\n{w_line}{olivia_comment}")
             return
 
-        # --- KBC callbacks ---
-        if act in ("kbc_a", "kbc_l", "kbc_q"):
-            owner_uid = int(parts[2])
-            if uid != owner_uid:
-                await query.answer("This is someone else's Hotseat! Use /kbc to start yours.", show_alert=True)
-                return
-            g = self.kbc.get(uid)
-            if not g:
-                await query.answer("KBC session expired. Use /kbc to play again!", show_alert=True)
-                return
-
-            if act == "kbc_q":
-                earned = self.kbc.earned_cents(g)
-                self.kbc.end(uid)
-                if earned > 0:
-                    await self._credit_wallet(uid, uname, earned)
-                await query.answer("Cashed out!")
-                await _edit_safe(
-                    query,
-                    f"💵 <b>𝐇ᴏᴛsᴇᴀᴛ 𝐐ᴜɪᴛ!</b>\n\n{mention_html(uid, uname)} walked away safely with <b>{fmt_cents(earned)}</b> credited to Wallet!",
-                )
-                return
-
-            if act == "kbc_l":
-                ltype = parts[3]
-                _, _, opts, correct, hint = self.kbc.current_question(g)
-                letters = ("A", "B", "C", "D")
-                if ltype == "5050" and not g.used_5050:
-                    g.used_5050 = True
-                    wrongs = [i for i in range(4) if i != correct]
-                    g.hidden_opts.update(random.sample(wrongs, 2))
-                    await query.answer("✂️ 50:50 used!")
-                    await _edit_safe(query, self._kbc_text(g, "✂️ <b>50:50:</b> Two wrong options eliminated!"), reply_markup=self._kbc_kb(g))
-                elif ltype == "poll" and not g.used_poll:
-                    g.used_poll = True
-                    p_correct = random.randint(54, 76)
-                    rem = 100 - p_correct
-                    other_idxs = [i for i in range(4) if i != correct]
-                    p1 = random.randint(5, rem - 10)
-                    p2 = random.randint(3, rem - p1 - 2)
-                    p3 = rem - p1 - p2
-                    pcts = {correct: p_correct, other_idxs[0]: p1, other_idxs[1]: p2, other_idxs[2]: p3}
-                    poll_str = "  ".join(f"<b>{letters[i]}</b>: {pcts[i]}%" for i in range(4))
-                    await query.answer("📊 Audience Poll ready!")
-                    await _edit_safe(query, self._kbc_text(g, f"📊 <b>Audience Poll:</b> {poll_str}"), reply_markup=self._kbc_kb(g))
-                elif ltype == "olivia" and not g.used_olivia:
-                    g.used_olivia = True
-                    await query.answer("💬 Olivia gave a hint!")
-                    await _edit_safe(query, self._kbc_text(g, f"💬 <b>Olivia's Hint:</b> {html.escape(hint)}"), reply_markup=self._kbc_kb(g))
-                return
-
-            if act == "kbc_a":
-                choice = int(parts[3])
-                _, _, opts, correct, _ = self.kbc.current_question(g)
-                if choice == correct:
-                    g.level += 1
-                    g.hidden_opts.clear()
-                    if g.level >= len(g.question_indices):
-                        jackpot = KBC_LADDER_CENTS[-1]
-                        self.kbc.end(uid)
-                        await self._credit_wallet(uid, uname, jackpot)
-                        await query.answer("🎉 JACKPOT!", show_alert=True)
-                        await _edit_safe(
-                            query,
-                            f"👑 <b>𝐂ʀᴏʀᴇᴘᴀᴛɪ 𝐉ᴀᴄᴋᴘᴏᴛ — 10/10!</b>\n\n"
-                            f"{mention_html(uid, uname)} conquered Olivia's Hotseat and won <b>+{fmt_cents(jackpot)}</b> Wallet! 🔥",
-                        )
-                        return
-                    await query.answer("✅ Correct! Next level!")
-                    await _edit_safe(query, self._kbc_text(g, "✅ <b>Correct!</b> Moving to the next question..."), reply_markup=self._kbc_kb(g))
-                else:
-                    self.kbc.end(uid)
-                    await query.answer("❌ Wrong answer!", show_alert=True)
-                    await _edit_safe(
-                        query,
-                        f"💔 <b>𝐖ʀᴏɴɢ 𝐀ɴsᴡᴇʀ!</b>\n\n"
-                        f"Correct Answer: <b>{html.escape(opts[correct])}</b>\n"
-                        f"{mention_html(uid, uname)} dropped out of the Hotseat. Try `/kbc` again!",
-                    )
-                return
-
-        # --- WordSeek End ---
-        if act == "ws_end":
-            cid = int(parts[2])
-            g = self.wordseek.get(cid)
-            secret = g.secret if g else ""
-            self.wordseek.cancel(cid)
-            await query.answer("WordSeek ended.")
-            await _edit_safe(query, f"🔤 WordSeek ended. Secret word was: <b><code>{secret}</code></b>" if secret else "🔤 WordSeek ended.")
+        if section == "econ":
+            await q.answer()
+            acc = await self.game.get_or_create_account(u.id, u.first_name or "Player")
+            bank_str = fmt_cents(acc["bank_cents"]) if acc.get("bank_opened") else "Closed (/bank)"
+            text = (
+                f"💰 <b>{stylize_ego('ECONOMY CENTER')}</b> — {html.escape(u.first_name or 'Player')}\n\n"
+                f"💵 Wallet: <b>{fmt_cents(acc['wallet_cents'])}</b>\n"
+                f"🏦 Bank: <b>{bank_str}</b>\n"
+                f"⚔️ Kills: <b>{acc.get('kills', 0)}</b> | 🥷 Robs: <b>{acc.get('robs', 0)}</b>"
+            )
+            await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=game_center_kb(u.id))
             return
 
-        # --- Crimson Red-Light Vault callbacks ---
-        if act in ("rl_dash", "rl_out"):
-            owner_uid = int(parts[2])
-            if uid != owner_uid:
-                await query.answer("Not your vault run! Use /redlight to start yours.", show_alert=True)
-                return
-            if act == "rl_out":
-                run = self.redlight.cashout(uid)
-                if not run or run.step == 0:
-                    await query.answer("Nothing to cash out!", show_alert=True)
+        # --- Hub Launch Buttons ---
+        if section == "launch":
+            target = parts[2] if len(parts) > 2 else ""
+            if target == "undercover":
+                if chat.type == "private":
+                    await q.answer("Add me to a group to play Undercover!", show_alert=True)
                     return
-                await self._credit_wallet(uid, uname, run.payout_cents)
-                await query.answer(f"💵 Cashed out {fmt_cents(run.payout_cents)}!")
-                await _edit_safe(
-                    query,
-                    f"💵 <b>𝐕ᴀᴜʟᴛ 𝐂ᴀsʜᴇᴅ 𝐎ᴜᴛ!</b>\n\n"
-                    f"{mention_html(uid, uname)} escaped at <b>{run.current_multiplier:.1f}x</b> and banked <b>+{fmt_cents(run.payout_cents)}</b> Wallet! 🔥",
+                ok, msg, g = self.undercover.create(chat.id, u.id, u.first_name or "Player")
+                if not ok or not g:
+                    await q.answer(msg, show_alert=True)
+                    return
+                await q.answer("Undercover lobby opened! (60s)")
+                sent = await q.message.reply_text(
+                    self._uc_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uc_lobby_kb(g)
+                )
+                g.lobby_msg_id = sent.message_id
+                self._spawn(self._uc_lobby_timer(chat.id, sent.message_id, context.bot))
+                return
+            if target == "uno":
+                if chat.type == "private":
+                    await q.answer("Add me to a group to play UNO!", show_alert=True)
+                    return
+                ok, msg, g = self.uno.create(chat.id, u.id, u.first_name or "Player")
+                if not ok or not g:
+                    await q.answer(msg, show_alert=True)
+                    return
+                await q.answer("UNO lobby opened! (60s)")
+                sent = await q.message.reply_text(
+                    self._uno_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uno_lobby_kb(g)
+                )
+                g.lobby_msg_id = sent.message_id
+                self._spawn(self._uno_lobby_timer(chat.id, sent.message_id, context.bot))
+                return
+            if target == "ludo":
+                if chat.type == "private":
+                    await q.answer("Add me to a group to play Ludo!", show_alert=True)
+                    return
+                ok, msg, g = self.ludo.create(chat.id, u.id, u.first_name or "Player")
+                if not ok or not g:
+                    await q.answer(msg, show_alert=True)
+                    return
+                await q.answer("Ludo lobby opened! (60s)")
+                sent = await q.message.reply_text(
+                    self._ludo_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ludo_lobby_kb(g)
+                )
+                g.lobby_msg_id = sent.message_id
+                self._spawn(self._ludo_lobby_timer(chat.id, sent.message_id, context.bot))
+                return
+            if target == "kbc":
+                await q.answer("Welcome to the Hotseat!")
+                g = self.kbc.start(u.id, chat.id)
+                await q.message.reply_text(
+                    self._kbc_text(g, u.first_name or "Player"),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._kbc_kb(g),
                 )
                 return
-
-            status, run = self.redlight.dash(uid)
-            if status == "none" or not run:
-                await query.answer("Run expired. Start a new one with /redlight!", show_alert=True)
+            if target == "wordseek":
+                await q.answer("Choose your WordSeek mode!")
+                await q.message.reply_text(
+                    self._ws_mode_text(), parse_mode=ParseMode.HTML, reply_markup=self._ws_mode_kb()
+                )
                 return
-            if status == "safe":
-                await query.answer(f"🟢 Safe! Now at {run.current_multiplier:.1f}x")
-                await _edit_safe(
-                    query,
-                    self._rl_text(run, f"🟢 <b>SAFE!</b> You froze just in time — now at <b>{run.current_multiplier:.1f}x</b>!"),
+            if target == "redlight":
+                ok_pay, bal = await self._debit(u.id, u.first_name or "Player", 10_000)
+                if not ok_pay:
+                    await q.answer(f"Need $100 Wallet cash (you have {fmt_cents(bal)})!", show_alert=True)
+                    return
+                await q.answer("Green Light! Go!")
+                run = self.redlight.start(u.id, chat.id, 10_000)
+                await q.message.reply_text(
+                    self._rl_text(run, u.first_name or "Player", "🟢 Green Light! Dash forward or Cash Out after Step 1."),
+                    parse_mode=ParseMode.HTML,
                     reply_markup=self._rl_kb(run),
                 )
-            elif status == "jackpot":
-                await self._credit_wallet(uid, uname, run.payout_cents)
-                await query.answer("👑 10x VAULT JACKPOT!", show_alert=True)
-                await _edit_safe(
-                    query,
-                    f"👑 <b>𝐂ʀɪᴍsᴏɴ 𝐕ᴀᴜʟᴛ 𝐉ᴀᴄᴋᴘᴏᴛ (10.0x)!</b>\n\n"
-                    f"{mention_html(uid, uname)} cleared all 6 steps and won <b>+{fmt_cents(run.payout_cents)}</b> Wallet! 🔥",
+                return
+            if target == "battle_help":
+                await q.answer("Reply to any rival's message with /battle 100!", show_alert=True)
+                return
+
+        # --- 1. Undercover Callbacks (NO Host-Only lock — open to all joined players!) ---
+        if section == "uc":
+            action = parts[2] if len(parts) > 2 else ""
+            if action == "join":
+                ok, msg, g = self.undercover.join(chat.id, u.id, u.first_name or "Player")
+                await q.answer(msg, show_alert=not ok)
+                if ok and g:
+                    try:
+                        await q.edit_message_text(
+                            self._uc_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uc_lobby_kb(g)
+                        )
+                    except BadRequest:
+                        pass
+                return
+            if action == "leave":
+                ok, msg, g = self.undercover.leave(chat.id, u.id)
+                await q.answer(msg, show_alert=not ok)
+                if ok:
+                    try:
+                        if g:
+                            await q.edit_message_text(
+                                self._uc_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uc_lobby_kb(g)
+                            )
+                        else:
+                            await q.edit_message_text("🛑 Undercover lobby closed (everyone left).")
+                    except BadRequest:
+                        pass
+                return
+            if action == "start":
+                g = self.undercover.get(chat.id)
+                if not g or u.id not in g.players:
+                    await q.answer("Join the lobby first to start the game!", show_alert=True)
+                    return
+                ok, msg, g = self.undercover.start(chat.id)
+                if not ok or not g:
+                    await q.answer(msg, show_alert=True)
+                    return
+                await q.answer("Match started! Tap Reveal My Word!")
+                try:
+                    await q.edit_message_text(
+                        self._uc_clue_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uc_clue_kb()
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "word":
+                w = self.undercover.word_for(chat.id, u.id)
+                if not w:
+                    await q.answer("You are not in this Undercover match!", show_alert=True)
+                    return
+                await q.answer(f"🔐 YOUR SECRET WORD:\n\n👉 {w}\n\nDon't say this word directly!", show_alert=True)
+                return
+            if action == "openvote":
+                g = self.undercover.get(chat.id)
+                if not g or u.id not in g.alive:
+                    await q.answer("Only active players in this match can open voting!", show_alert=True)
+                    return
+                g = self.undercover.open_vote(chat.id)
+                if not g:
+                    await q.answer("Cannot open voting right now.", show_alert=True)
+                    return
+                await q.answer("Voting is now open!")
+                try:
+                    await q.edit_message_text(
+                        self._uc_vote_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uc_vote_kb(g)
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "vote" and len(parts) > 3:
+                target_uid = int(parts[3])
+                ok, msg, g = self.undercover.cast_vote(chat.id, u.id, target_uid)
+                await q.answer(msg, show_alert=not ok)
+                if ok and g:
+                    try:
+                        await q.edit_message_text(
+                            self._uc_vote_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uc_vote_kb(g)
+                        )
+                    except BadRequest:
+                        pass
+                return
+            if action == "tally":
+                g = self.undercover.get(chat.id)
+                if not g or u.id not in g.alive:
+                    await q.answer("Only active players in this match can tally votes!", show_alert=True)
+                    return
+                res = self.undercover.resolve_round(chat.id)
+                if not res:
+                    await q.answer("Game already ended.", show_alert=True)
+                    return
+                await q.answer("Votes tallied!")
+                st = res["status"]
+
+                if st == "tie":
+                    g2 = res["game"]
+                    try:
+                        await q.edit_message_text(
+                            self._uc_clue_text(g2, note="⚖️ <b>Votes Tied!</b> Nobody was eliminated — moving to next round!"),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._uc_clue_kb(),
+                        )
+                    except BadRequest:
+                        pass
+                    return
+
+                if st == "continue":
+                    g2 = res["game"]
+                    acc_mention = mention_html(res["accused_id"], res["accused_name"])
+                    try:
+                        await q.edit_message_text(
+                            self._uc_clue_text(
+                                g2,
+                                note=f"💀 {acc_mention} was voted out — and they were <b>INNOCENT!</b> 😱\n🕵️ The Impostor is still hiding! Next round begins!",
+                            ),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._uc_clue_kb(),
+                        )
+                    except BadRequest:
+                        pass
+                    return
+
+                imp_mention = mention_html(res["impostor_id"], res["impostor_name"])
+                if st == "civilians_win":
+                    for puid, pname in res["players"].items():
+                        if puid != res["impostor_id"]:
+                            await self._credit(puid, pname, UNDERCOVER_CIVILIAN_REWARD)
+                    verdict = (
+                        f"🎉 <b>CIVILIANS WIN!</b>\n"
+                        f"🕵️ Impostor {imp_mention} was caught!\n"
+                        f"💰 Every Civilian earned <b>+{fmt_cents(UNDERCOVER_CIVILIAN_REWARD)}</b>!"
+                    )
+                else:
+                    await self._credit(res["impostor_id"], res["impostor_name"], UNDERCOVER_IMPOSTOR_REWARD)
+                    verdict = (
+                        f"😈 <b>IMPOSTOR WINS!</b>\n"
+                        f"🕵️ {imp_mention} survived to the final 2!\n"
+                        f"💰 Impostor stole <b>+{fmt_cents(UNDERCOVER_IMPOSTOR_REWARD)}</b>!"
+                    )
+                try:
+                    await q.edit_message_text(
+                        f"🕵️ <b>{stylize_ego('UNDERCOVER')} — FINAL VERDICT</b>\n\n"
+                        f"{verdict}\n\n"
+                        f"🔑 <b>Civilian Word:</b> <code>{html.escape(res['civilian_word'])}</code>\n"
+                        f"🎭 <b>Impostor Word:</b> <code>{html.escape(res['impostor_word'])}</code>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "cancel":
+                g = self.undercover.get(chat.id)
+                if not g or u.id not in g.players:
+                    await q.answer("Only players in this match can cancel it!", show_alert=True)
+                    return
+                self.undercover.cancel(chat.id)
+                await q.answer("Undercover cancelled.")
+                try:
+                    await q.edit_message_text(
+                        f"🛑 Undercover match ended by {mention_html(u.id, u.first_name or 'Player')}.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+
+        # --- 2. Roast Battle Callbacks (Guaranteed Full Refund on Decline / Cancel / Draw) ---
+        if section == "bt":
+            action = parts[2] if len(parts) > 2 else ""
+            if action == "accept":
+                b = self.battle.get(chat.id)
+                if not b or b.phase != "invite":
+                    await q.answer("This challenge has expired.", show_alert=True)
+                    return
+                if u.id != b.opponent_id:
+                    await q.answer("Only the challenged rival can accept!", show_alert=True)
+                    return
+                ok_a, _ = await self._debit(b.challenger_id, b.challenger_name, b.bet_cents)
+                if not ok_a:
+                    self.battle.cancel(chat.id)
+                    await q.answer("Challenger no longer has enough cash!", show_alert=True)
+                    try:
+                        await q.edit_message_text("💸 Roast Battle cancelled — challenger ran out of Wallet cash.")
+                    except BadRequest:
+                        pass
+                    return
+                b.staked_a = True
+                ok_b, bal_b = await self._debit(b.opponent_id, b.opponent_name, b.bet_cents)
+                if not ok_b:
+                    refund_note = await self._refund_battle(b)
+                    self.battle.cancel(chat.id)
+                    await q.answer(f"You need {fmt_cents(b.bet_cents)} (you have {fmt_cents(bal_b)})!", show_alert=True)
+                    try:
+                        await q.edit_message_text(
+                            f"💸 Battle cancelled — opponent lacked Wallet cash.{refund_note}",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except BadRequest:
+                        pass
+                    return
+                b.staked_b = True
+                self.battle.accept(chat.id)
+                await q.answer("Battle LIVE! Drop 2 roast lines each!")
+                cancel_kb = InlineKeyboardMarkup([[_btn("🛑 𝐂ᴀɴᴄᴇʟ & 𝐑ᴇғᴜɴᴅ", callback_data="arc:bt:cancel", style="danger")]])
+                try:
+                    await q.edit_message_text(
+                        f"🔥 <b>{stylize_ego('ROAST BATTLE LIVE!')}</b>\n\n"
+                        f"🔴 {mention_html(b.challenger_id, b.challenger_name)} <b>VS</b> "
+                        f"🔵 {mention_html(b.opponent_id, b.opponent_name)}\n"
+                        f"💰 <b>Pot:</b> {fmt_cents(b.bet_cents * 2)} <i>(Draw/Cancel = 100% Refund)</i>\n\n"
+                        "💬 Both fighters: send <b>2 roast messages</b> right here in chat!\n"
+                        "<i>Once both finish 2 lines, Crowd Voting opens automatically.</i>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=cancel_kb,
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "decline":
+                b = self.battle.get(chat.id)
+                if not b or u.id not in (b.challenger_id, b.opponent_id):
+                    await q.answer("Only the fighters can decline!", show_alert=True)
+                    return
+                self.battle.cancel(chat.id)
+                refund_note = await self._refund_battle(b)
+                await q.answer("Challenge declined.")
+                try:
+                    await q.edit_message_text(
+                        f"🏃 Roast Battle declined by {mention_html(u.id, u.first_name or 'Player')}.{refund_note}",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "cancel":
+                b = self.battle.get(chat.id)
+                if not b or u.id not in (b.challenger_id, b.opponent_id):
+                    await q.answer("Only the fighters can cancel this battle!", show_alert=True)
+                    return
+                self.battle.cancel(chat.id)
+                refund_note = await self._refund_battle(b)
+                await q.answer("Battle cancelled & refunded!", show_alert=True)
+                try:
+                    await q.edit_message_text(
+                        f"🛑 <b>Roast Battle Cancelled</b> by {mention_html(u.id, u.first_name or 'Player')}.{refund_note}",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "vote" and len(parts) > 3:
+                side = parts[3]
+                ok, msg, b = self.battle.vote(chat.id, u.id, side)
+                await q.answer(msg, show_alert=not ok)
+                if ok and b:
+                    try:
+                        await q.edit_message_text(
+                            self._battle_vote_text(b), parse_mode=ParseMode.HTML, reply_markup=self._battle_vote_kb(b)
+                        )
+                    except BadRequest:
+                        pass
+                return
+            if action == "finish":
+                res = self.battle.finish(chat.id)
+                if not res:
+                    await q.answer("Battle already ended.", show_alert=True)
+                    return
+                await q.answer("Calculating verdict...")
+                b = res["battle"]
+                va, vb = res["votes_a"], res["votes_b"]
+                pot = res["pot_cents"]
+                winner = res["winner"]
+
+                olivia_comment = ""
+                try:
+                    prompt = (
+                        f"Short witty 1-line Hinglish judge comment for a Telegram roast battle between "
+                        f"{b.challenger_name} (lines: {b.lines_a}) and {b.opponent_name} (lines: {b.lines_b}). "
+                        f"Votes: {va}-{vb}. Keep it fun, playful, under 22 words."
+                    )
+                    out, _, _ = await self.router.generate_reply(
+                        "You are Olivia, a witty Indian girl judging a friendly group roast battle.",
+                        prompt,
+                    )
+                    if out:
+                        olivia_comment = f"\n\n💬 <b>Olivia's Verdict:</b> <i>{html.escape(out.strip()[:180])}</i>"
+                except Exception:
+                    pass
+
+                if winner == "tie":
+                    refund_note = await self._refund_battle(b)
+                    verdict_line = f"🤝 <b>IT'S A DRAW ({va}–{vb})!</b>{refund_note}"
+                elif winner == "a":
+                    b.staked_a = b.staked_b = False
+                    await self._credit(b.challenger_id, b.challenger_name, pot)
+                    verdict_line = (
+                        f"🏆 <b>WINNER:</b> {mention_html(b.challenger_id, b.challenger_name)} ({va}–{vb})\n"
+                        f"💰 Won the entire <b>{fmt_cents(pot)}</b> pot!"
+                    )
+                else:
+                    b.staked_a = b.staked_b = False
+                    await self._credit(b.opponent_id, b.opponent_name, pot)
+                    verdict_line = (
+                        f"🏆 <b>WINNER:</b> {mention_html(b.opponent_id, b.opponent_name)} ({vb}–{va})\n"
+                        f"💰 Won the entire <b>{fmt_cents(pot)}</b> pot!"
+                    )
+
+                try:
+                    await q.edit_message_text(
+                        f"⚖️ <b>{stylize_ego('ROAST BATTLE — FINAL RESULT')}</b>\n\n"
+                        f"{verdict_line}{olivia_comment}",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+
+        # --- 3. Desi KBC Callbacks ---
+        if section == "kbc" and len(parts) >= 4:
+            action = parts[2]
+            owner_uid = int(parts[3])
+            if u.id != owner_uid:
+                await q.answer("This is not your Hotseat! Start your own with /kbc.", show_alert=True)
+                return
+            g = self.kbc.get(owner_uid)
+            if not g:
+                await q.answer("Session expired — run /kbc to play again!", show_alert=True)
+                return
+
+            cat, qtext, opts, correct_idx, hint = self.kbc.current_question(g)
+            letters = ("A", "B", "C", "D")
+
+            if action == "5050":
+                if g.used_5050:
+                    await q.answer("50:50 already used!", show_alert=True)
+                    return
+                g.used_5050 = True
+                wrongs = [i for i in range(4) if i != correct_idx]
+                g.hidden_opts = set(random.sample(wrongs, 2))
+                await q.answer("✂️ 50:50 activated! 2 wrong options removed.")
+                try:
+                    await q.edit_message_text(
+                        self._kbc_text(g, u.first_name or "Player", "✂️ <i>50:50 Lifeline used!</i>"),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._kbc_kb(g),
+                    )
+                except BadRequest:
+                    pass
+                return
+
+            if action == "poll":
+                if g.used_poll:
+                    await q.answer("Audience Poll already used!", show_alert=True)
+                    return
+                g.used_poll = True
+                pcts = [0, 0, 0, 0]
+                correct_pct = random.randint(58, 78)
+                pcts[correct_idx] = correct_pct
+                rem = 100 - correct_pct
+                others = [i for i in range(4) if i != correct_idx and i not in g.hidden_opts]
+                for idx_pos, oi in enumerate(others):
+                    share = rem if idx_pos == len(others) - 1 else random.randint(0, rem)
+                    pcts[oi] = share
+                    rem -= share
+                poll_str = " | ".join(f"<b>{letters[i]}:</b> {pcts[i]}%" for i in range(4) if i not in g.hidden_opts)
+                await q.answer("📊 Audience Poll ready!")
+                try:
+                    await q.edit_message_text(
+                        self._kbc_text(g, u.first_name or "Player", f"📊 <b>Audience Poll:</b> {poll_str}"),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._kbc_kb(g),
+                    )
+                except BadRequest:
+                    pass
+                return
+
+            if action == "ask":
+                if g.used_olivia:
+                    await q.answer("Ask Olivia already used!", show_alert=True)
+                    return
+                g.used_olivia = True
+                await q.answer("💬 Olivia whispered a hint!")
+                try:
+                    await q.edit_message_text(
+                        self._kbc_text(g, u.first_name or "Player", f"💬 <b>Olivia's Hint:</b> <i>{html.escape(hint)}</i>"),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._kbc_kb(g),
+                    )
+                except BadRequest:
+                    pass
+                return
+
+            if action == "quit":
+                earned = self.kbc.earned_cents(g)
+                self.kbc.end(owner_uid)
+                if earned > 0:
+                    await self._credit(owner_uid, u.first_name or "Player", earned)
+                await q.answer("Cashed out!")
+                try:
+                    await q.edit_message_text(
+                        f"💰 <b>{stylize_ego('OLIVIA HOTSEAT — WALKED AWAY')}</b>\n\n"
+                        f"👤 {mention_html(owner_uid, u.first_name or 'Player')} cashed out with <b>{fmt_cents(earned)}</b> Wallet!",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+
+            if action == "ans" and len(parts) > 4:
+                pick = int(parts[4])
+                if pick == correct_idx:
+                    g.level += 1
+                    g.hidden_opts.clear()
+                    if g.level >= len(KBC_LADDER_CENTS):
+                        jackpot = KBC_LADDER_CENTS[-1]
+                        self.kbc.end(owner_uid)
+                        await self._credit(owner_uid, u.first_name or "Player", jackpot)
+                        await q.answer("🏆 CROREPATI JACKPOT!!")
+                        try:
+                            await q.edit_message_text(
+                                f"👑 <b>{stylize_ego('OLIVIA HOTSEAT — JACKPOT!')}</b>\n\n"
+                                f"🎉 {mention_html(owner_uid, u.first_name or 'Player')} cleared ALL 10 QUESTIONS!\n"
+                                f"💰 Grand Prize: <b>+{fmt_cents(jackpot)}</b> added to Wallet!",
+                                parse_mode=ParseMode.HTML,
+                            )
+                        except BadRequest:
+                            pass
+                        return
+                    await q.answer(f"✅ Correct! Level {g.level + 1} unlocked!")
+                    try:
+                        await q.edit_message_text(
+                            self._kbc_text(g, u.first_name or "Player", f"✅ <b>Correct!</b> Locked <b>{fmt_cents(self.kbc.earned_cents(g))}</b> so far."),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._kbc_kb(g),
+                        )
+                    except BadRequest:
+                        pass
+                else:
+                    self.kbc.end(owner_uid)
+                    await q.answer("❌ Wrong answer!", show_alert=True)
+                    try:
+                        await q.edit_message_text(
+                            f"❌ <b>{stylize_ego('OLIVIA HOTSEAT — GAME OVER')}</b>\n\n"
+                            f"👤 {mention_html(owner_uid, u.first_name or 'Player')} missed Q{g.level + 1}!\n"
+                            f"✅ Correct Answer: <b>{letters[correct_idx]}. {html.escape(opts[correct_idx])}</b>\n"
+                            "Try again anytime with /kbc!",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except BadRequest:
+                        pass
+                return
+
+        # --- 4. WordSeek Callbacks (Free + Paid Challenge Mode) ---
+        if section == "ws":
+            action = parts[2] if len(parts) > 2 else ""
+            if action == "start" and len(parts) >= 5:
+                mode = parts[3]
+                bet_dollars = int(parts[4])
+                if self.wordseek.get(chat.id):
+                    await q.answer("A WordSeek round is already running in this chat!", show_alert=True)
+                    return
+                bet_cents = bet_dollars * 100
+                if mode == "paid" and bet_cents > 0:
+                    ok_pay, bal = await self._debit(u.id, u.first_name or "Player", bet_cents)
+                    if not ok_pay:
+                        await q.answer(f"Need {fmt_cents(bet_cents)} Wallet cash (you have {fmt_cents(bal)})!", show_alert=True)
+                        return
+                    _, g = self.wordseek.start(
+                        chat.id, mode="paid", owner_id=u.id, owner_name=u.first_name or "Player", bet_cents=bet_cents
+                    )
+                    await q.answer(f"Paid Challenge started! Win {fmt_cents(g.reward_cents)}!")
+                else:
+                    _, g = self.wordseek.start(chat.id, mode="free")
+                    await q.answer("Normal Free Mode started!")
+                try:
+                    await q.edit_message_text(
+                        self._ws_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ws_kb(g)
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "cancel":
+                g = self.wordseek.get(chat.id)
+                if not g:
+                    await q.answer("No active WordSeek round.", show_alert=True)
+                    return
+                if g.mode == "paid" and g.owner_id and u.id != g.owner_id:
+                    await q.answer("Only the challenger can cancel their Paid WordSeek!", show_alert=True)
+                    return
+                self.wordseek.cancel(chat.id)
+                refund_note = ""
+                if g.mode == "paid" and len(g.guesses) == 0 and g.bet_cents > 0:
+                    await self._credit(g.owner_id, g.owner_name, g.bet_cents)
+                    refund_note = f"\n💰 Full Refund: <b>{fmt_cents(g.bet_cents)}</b> returned to Wallet!"
+                await q.answer("WordSeek ended.")
+                try:
+                    await q.edit_message_text(
+                        f"🛑 <b>WordSeek Ended</b> — The word was <code>{g.secret}</code>.{refund_note}",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+
+        # --- 5. Crimson Red-Light Vault Callbacks ---
+        if section == "rl" and len(parts) >= 4:
+            action = parts[2]
+            owner_uid = int(parts[3])
+            if u.id != owner_uid:
+                await q.answer("Start your own run with /redlight!", show_alert=True)
+                return
+            if action == "dash":
+                status, run = self.redlight.dash(owner_uid)
+                if status == "none" or not run:
+                    await q.answer("Run expired — start a new one with /redlight!", show_alert=True)
+                    return
+                if status == "caught":
+                    await q.answer("🔴 RED LIGHT! BUSTED!", show_alert=True)
+                    try:
+                        await q.edit_message_text(
+                            f"🔴 <b>{stylize_ego('RED LIGHT — CAUGHT!')}</b>\n\n"
+                            f"💥 {mention_html(owner_uid, u.first_name or 'Player')} moved on Red Light and lost <b>{fmt_cents(run.bet_cents)}</b>!\n"
+                            "Try again with /redlight!",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except BadRequest:
+                        pass
+                    return
+                if status == "jackpot":
+                    payout = run.payout_cents
+                    await self._credit(owner_uid, u.first_name or "Player", payout)
+                    await q.answer("👑 10x VAULT JACKPOT!!")
+                    try:
+                        await q.edit_message_text(
+                            f"👑 <b>{stylize_ego('RED-LIGHT VAULT — 10X JACKPOT!')}</b>\n\n"
+                            f"🔥 {mention_html(owner_uid, u.first_name or 'Player')} cleared ALL 6 STEPS!\n"
+                            f"💰 Won <b>+{fmt_cents(payout)}</b> Wallet!",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except BadRequest:
+                        pass
+                    return
+                await q.answer(f"🟢 SAFE! {run.current_multiplier:.1f}x")
+                try:
+                    await q.edit_message_text(
+                        self._rl_text(run, u.first_name or "Player", f"🟢 <b>Safe!</b> You're at <b>{run.current_multiplier:.1f}x</b>!"),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._rl_kb(run),
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "cash":
+                run = self.redlight.cashout(owner_uid)
+                if not run or run.step == 0:
+                    await q.answer("Nothing to cash out yet!", show_alert=True)
+                    return
+                payout = run.payout_cents
+                await self._credit(owner_uid, u.first_name or "Player", payout)
+                await q.answer(f"💰 Cashed out {fmt_cents(payout)}!")
+                try:
+                    await q.edit_message_text(
+                        f"💰 <b>{stylize_ego('RED-LIGHT VAULT — CASHED OUT!')}</b>\n\n"
+                        f"🏃 {mention_html(owner_uid, u.first_name or 'Player')} escaped at <b>{run.current_multiplier:.1f}x</b>!\n"
+                        f"💵 Added <b>+{fmt_cents(payout)}</b> to Wallet!",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+
+        # --- 6. OLIVIA UNO Callbacks ---
+        if section == "uno":
+            action = parts[2] if len(parts) > 2 else ""
+            if action == "join":
+                ok, msg, g = self.uno.join(chat.id, u.id, u.first_name or "Player")
+                await q.answer(msg, show_alert=not ok)
+                if ok and g:
+                    try:
+                        await q.edit_message_text(
+                            self._uno_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uno_lobby_kb(g)
+                        )
+                    except BadRequest:
+                        pass
+                return
+            if action == "start":
+                g = self.uno.get(chat.id)
+                if not g or u.id not in g.players:
+                    await q.answer("Join the UNO lobby first!", show_alert=True)
+                    return
+                ok, msg, g = self.uno.start(chat.id)
+                if not ok or not g:
+                    await q.answer(msg, show_alert=True)
+                    return
+                await q.answer("UNO Match Started!")
+                try:
+                    await q.edit_message_text(
+                        self._uno_board_text(g), parse_mode=ParseMode.HTML, reply_markup=self._uno_board_kb()
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "hand":
+                g = self.uno.get(chat.id)
+                if not g or g.phase != "active" or u.id not in g.hands:
+                    await q.answer("You are not in this UNO match!", show_alert=True)
+                    return
+                hand = g.hands[u.id]
+                playable = set(self.uno.playable_indices(g, u.id))
+                items = [
+                    f"{'✅' if i in playable else '•'} {fmt_uno_card(c)} ({uno_card_code(c)})"
+                    for i, c in enumerate(hand)
+                ]
+                summary = "\n".join(items[:14])
+                if len(items) > 14:
+                    summary += f"\n...+{len(items) - 14} more"
+                await q.answer(
+                    f"🃏 YOUR UNO HAND ({len(hand)}):\n{summary}\n\n✅ = Playable now!",
+                    show_alert=True,
                 )
-            else:
-                await query.answer("🔴 RED LIGHT — CAUGHT!", show_alert=True)
-                await _edit_safe(
-                    query,
-                    f"🔴 <b>𝐑ᴇᴅ 𝐋ɪɢʜᴛ — 𝐂ᴀᴜɢʜᴛ!</b>\n\n"
-                    f"{mention_html(uid, uname)} moved on Red Light and lost <b>{fmt_cents(run.bet_cents)}</b>. Try `/redlight` again!",
-                )
-            return
+                return
+            if action == "auto":
+                g = self.uno.get(chat.id)
+                if not g or g.phase != "active":
+                    await q.answer("No active UNO match.", show_alert=True)
+                    return
+                if u.id != g.current_uid:
+                    await q.answer("Wait for your turn!", show_alert=True)
+                    return
+                playable = self.uno.playable_indices(g, u.id)
+                if not playable:
+                    ok, msg, g2 = self.uno.draw_card(chat.id, u.id)
+                    await q.answer(f"No playable card — {msg}", show_alert=True)
+                    if ok and g2:
+                        try:
+                            await q.edit_message_text(
+                                self._uno_board_text(g2), parse_mode=ParseMode.HTML, reply_markup=self._uno_board_kb()
+                            )
+                        except BadRequest:
+                            pass
+                    return
+                # Prefer non-wild card first
+                pick_idx = next((i for i in playable if g.hands[u.id][i][0] != "W"), playable[0])
+                status, msg, g2 = self.uno.play_card(chat.id, u.id, pick_idx)
+                if status == "won" and g2:
+                    await self._credit(u.id, u.first_name or "Player", UNO_WIN_REWARD)
+                    await q.answer("🏆 YOU WON UNO!")
+                    try:
+                        await q.edit_message_text(
+                            f"🏆 <b>{stylize_ego('OLIVIA UNO CHAMPION!')}</b>\n\n"
+                            f"🎉 {mention_html(u.id, u.first_name or 'Player')} won <b>+{fmt_cents(UNO_WIN_REWARD)}</b> Wallet!\n"
+                            f"🎴 <i>{html.escape(msg)}</i>",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except BadRequest:
+                        pass
+                    return
+                await q.answer("Card played!")
+                if g2:
+                    try:
+                        await q.edit_message_text(
+                            self._uno_board_text(g2), parse_mode=ParseMode.HTML, reply_markup=self._uno_board_kb()
+                        )
+                    except BadRequest:
+                        pass
+                return
+            if action == "draw":
+                ok, msg, g2 = self.uno.draw_card(chat.id, u.id)
+                await q.answer(msg, show_alert=True)
+                if ok and g2:
+                    try:
+                        await q.edit_message_text(
+                            self._uno_board_text(g2), parse_mode=ParseMode.HTML, reply_markup=self._uno_board_kb()
+                        )
+                    except BadRequest:
+                        pass
+                return
+            if action == "cancel":
+                g = self.uno.get(chat.id)
+                if not g or u.id not in g.players:
+                    await q.answer("Only players in this match can cancel UNO!", show_alert=True)
+                    return
+                self.uno.cancel(chat.id)
+                await q.answer("UNO match ended.")
+                try:
+                    await q.edit_message_text(
+                        f"🛑 UNO match ended by {mention_html(u.id, u.first_name or 'Player')}.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
+
+        # --- 7. OLIVIA LUDO Callbacks ---
+        if section == "ludo":
+            action = parts[2] if len(parts) > 2 else ""
+            if action == "join":
+                ok, msg, g = self.ludo.join(chat.id, u.id, u.first_name or "Player")
+                await q.answer(msg, show_alert=not ok)
+                if ok and g:
+                    try:
+                        await q.edit_message_text(
+                            self._ludo_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ludo_lobby_kb(g)
+                        )
+                    except BadRequest:
+                        pass
+                return
+            if action == "start":
+                g = self.ludo.get(chat.id)
+                if not g or u.id not in g.players:
+                    await q.answer("Join the Ludo lobby first!", show_alert=True)
+                    return
+                ok, msg, g = self.ludo.start(chat.id)
+                if not ok or not g:
+                    await q.answer(msg, show_alert=True)
+                    return
+                await q.answer("Ludo Race Started!")
+                try:
+                    await q.edit_message_text(
+                        self._ludo_board_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ludo_board_kb()
+                    )
+                except BadRequest:
+                    pass
+                return
+            if action == "roll":
+                status, dice, msg, g2 = self.ludo.roll(chat.id, u.id)
+                if status == "err":
+                    await q.answer(msg, show_alert=True)
+                    return
+                if status == "won" and g2:
+                    await self._credit(u.id, u.first_name or "Player", LUDO_WIN_REWARD)
+                    await q.answer(f"🎲 {dice} — YOU WON LUDO!")
+                    try:
+                        await q.edit_message_text(
+                            f"🏆 <b>{stylize_ego('OLIVIA LUDO CHAMPION!')}</b>\n\n"
+                            f"🎉 {mention_html(u.id, u.first_name or 'Player')} reached 🏠 HOME first and won <b>+{fmt_cents(LUDO_WIN_REWARD)}</b> Wallet!\n"
+                            f"🎲 <i>{html.escape(msg)}</i>",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except BadRequest:
+                        pass
+                    return
+                await q.answer(f"🎲 Rolled {dice}!")
+                if g2:
+                    try:
+                        await q.edit_message_text(
+                            self._ludo_board_text(g2), parse_mode=ParseMode.HTML, reply_markup=self._ludo_board_kb()
+                        )
+                    except BadRequest:
+                        pass
+                return
+            if action == "cancel":
+                g = self.ludo.get(chat.id)
+                if not g or u.id not in g.players:
+                    await q.answer("Only players in this match can cancel Ludo!", show_alert=True)
+                    return
+                self.ludo.cancel(chat.id)
+                await q.answer("Ludo match ended.")
+                try:
+                    await q.edit_message_text(
+                        f"🛑 Ludo match ended by {mention_html(u.id, u.first_name or 'Player')}.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    pass
+                return
