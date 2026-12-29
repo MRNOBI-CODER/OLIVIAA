@@ -15,15 +15,16 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import logging
 import random
 
-from telegram import InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from adapters.telegram.ui.card_maker import mention_html
+from adapters.telegram.ui.card_maker import mention_html, render_ttt_board
 from adapters.telegram.ui.keyboards import _btn, game_center_kb
 from adapters.telegram.ui.typography import stylize_ego
 from config.settings import Settings
@@ -50,6 +51,7 @@ from modules.game.arcade import (
     uno_card_code,
 )
 from modules.game.service import GameService
+from modules.game.ttt import TTTGame, TTTManager, choose_bot_move
 from adapters.telegram.ui.typography import fmt_cents
 
 logger = logging.getLogger("olivia.arcade")
@@ -58,6 +60,7 @@ UNDERCOVER_CIVILIAN_REWARD = 25_000   # $250 each
 UNDERCOVER_IMPOSTOR_REWARD = 40_000   # $400
 UNO_WIN_REWARD = 35_000               # $350
 LUDO_WIN_REWARD = 30_000              # $300
+TTT_WIN_REWARD = 15_000               # $150
 LOBBY_TIMEOUT_SECONDS = 60
 
 
@@ -75,6 +78,7 @@ class ArcadeHandlers:
         self.redlight = RedLightManager()
         self.uno = UnoManager()
         self.ludo = LudoManager()
+        self.ttt = TTTManager()
 
         # Strong references to active lobby timer tasks so asyncio never drops them
         self._tasks: set[asyncio.Task] = set()
@@ -117,7 +121,8 @@ class ArcadeHandlers:
             "🎲 <b>/ludo</b> — Fast 2–4P Ludo Race (+$300 Winner Reward)\n"
             "🧠 <b>/kbc</b> — Desi KBC Hotseat ($100 → $10,000 + 3 Lifelines)\n"
             "🔤 <b>/wordseek</b> <i>(/workseek, /ws)</i> — Free &amp; Paid 2.5x Challenge\n"
-            "🚦 <b>/redlight [bet]</b> — High-Stakes Vault Dash (Up to 10x)\n\n"
+            "🚦 <b>/redlight [bet]</b> — High-Stakes Vault Dash (Up to 10x)\n"
+            "❌ <b>/ttt</b> — Live-Board Tic-Tac-Toe (vs Olivia AI / 1v1 PvP)\n\n"
             "🏦 <i>Also live:</i> <b>/heist</b> (Team Vault) • <b>/quiz</b> (Anime Quiz) • <b>/game</b> (Economy)"
         )
 
@@ -136,7 +141,7 @@ class ArcadeHandlers:
                 _btn("🚦 𝐑ᴇᴅ-𝐋ɪɢʜᴛ ($100)", callback_data="arc:launch:redlight", style="danger"),
             ],
             [
-                _btn("🎤 𝐑ᴏᴀsᴛ 𝐁ᴀᴛᴛʟᴇ 𝐈ɴғᴏ", callback_data="arc:launch:battle_help"),
+                _btn("❌ 𝐓ɪᴄ-𝐓ᴀᴄ-𝐓ᴏᴇ", callback_data="arc:launch:ttt", style="danger"),
                 _btn("💰 𝐄ᴄᴏɴᴏᴍʏ (/game)", callback_data="arc:econ"),
             ],
         ])
@@ -905,6 +910,179 @@ class ArcadeHandlers:
 
     # ===================== CALLBACK ROUTER (arc:*) =====================
 
+
+    # ===================== 8. LIVE-BOARD TIC-TAC-TOE (/ttt) =====================
+
+    async def _ttt_top3(self) -> list[tuple[str, int]]:
+        try:
+            docs = await self.mongo.db.ttt_stats.find({"wins": {"$gt": 0}}).sort("wins", -1).limit(3).to_list(length=3)
+            return [(str(d.get("name") or "Player"), int(d.get("wins", 0))) for d in docs]
+        except Exception:
+            return []
+
+    async def _ttt_record(self, uid: int, name: str, result: str) -> None:
+        if uid <= 0:
+            return
+        inc = {"wins": 1} if result == "win" else {"losses": 1} if result == "loss" else {"draws": 1}
+        try:
+            await self.mongo.db.ttt_stats.update_one(
+                {"user_id": uid},
+                {"$set": {"name": name or "Player"}, "$inc": inc},
+                upsert=True,
+            )
+        except Exception:
+            pass
+
+    def _ttt_mode_label(self, g: TTTGame) -> str:
+        if g.mode == "pvp":
+            return "1v1 PVP"
+        return f"{g.difficulty.upper()} AI"
+
+    def _ttt_caption(self, g: TTTGame, extra_note: str = "") -> str:
+        header = f"<b>{stylize_ego('OLIVIA TIC-TAC-TOE')}</b>  •  {g.score_x} : {g.score_o}"
+        p_x = mention_html(g.x_id, g.x_name)
+        p_o = mention_html(g.o_id, g.o_name) if g.o_id > 0 else f"<b>{html.escape(g.o_name)}</b>"
+        vs_line = f"❌ {p_x}  vs  ⭕ {p_o}"
+        if g.status == "waiting":
+            st = f"⏳ <i>Waiting for a friend to join, or tap Play vs Olivia ({g.difficulty.title()} AI).</i>"
+        elif g.winner == "X":
+            st = f"🏆 <b>{p_x} wins!</b>"
+        elif g.winner == "O":
+            st = f"🏆 <b>{p_o} wins!</b>"
+        elif g.winner == "draw":
+            st = "🤝 <b>It's a draw!</b>"
+        else:
+            cur = p_x if g.turn == "X" else p_o
+            st = f"⚡ {cur}'s turn  •  <i>{self._ttt_mode_label(g)}</i>"
+        tail = f"\n{extra_note}" if extra_note else ""
+        return f"{header}\n{vs_line}\n{st}{tail}"
+
+    def _ttt_kb(self, g: TTTGame) -> InlineKeyboardMarkup:
+        rows = []
+        if g.status == "waiting":
+            rows.append([
+                _btn("🤖 𝐏ʟᴀʏ ᴠs 𝐎ʟɪᴠɪᴀ", callback_data="arc:ttt:vsbot", style="success"),
+                _btn("⚔️ 𝐉ᴏɪɴ 1ᴠ1", callback_data="arc:ttt:join", style="primary"),
+            ])
+            rows.append([
+                _btn("𝐄ᴀsʏ", callback_data="arc:ttt:diff:easy", style="success" if g.difficulty == "easy" else None),
+                _btn("𝐌ᴇᴅɪᴜᴍ", callback_data="arc:ttt:diff:medium", style="primary" if g.difficulty == "medium" else None),
+                _btn("𝐇ᴀʀᴅ", callback_data="arc:ttt:diff:hard", style="danger" if g.difficulty == "hard" else None),
+            ])
+            rows.append([
+                _btn("📊 𝐒ᴛᴀᴛs", callback_data="arc:ttt:stats", style="primary"),
+                _btn("🛑 𝐄ɴᴅ", callback_data="arc:ttt:end", style="danger"),
+            ])
+            return InlineKeyboardMarkup(rows)
+
+        # 3x3 Bot API 9.4 Colored Board Grid (Blue empty, Red X, Green O)
+        for r in range(3):
+            row_btns = []
+            for c in range(3):
+                idx = r * 3 + c
+                mark = g.board[idx]
+                if mark == "X":
+                    row_btns.append(_btn("✕", callback_data=f"arc:ttt:m:{idx}", style="danger"))
+                elif mark == "O":
+                    row_btns.append(_btn("◯", callback_data=f"arc:ttt:m:{idx}", style="success"))
+                else:
+                    row_btns.append(_btn(" ", callback_data=f"arc:ttt:m:{idx}", style="primary"))
+            rows.append(row_btns)
+
+        # Turn / Result Banner Button
+        if g.status == "playing":
+            if g.turn == "X":
+                rows.append([_btn(f"⚡ {g.x_name[:18]}'s turn", callback_data="arc:ttt:noop", style="danger")])
+            else:
+                rows.append([_btn(f"⚡ {g.o_name[:18]}'s turn", callback_data="arc:ttt:noop", style="success")])
+            rows.append([
+                _btn("🔄 𝐑ᴇsᴛᴀʀᴛ", callback_data="arc:ttt:restart", style="primary"),
+                _btn("📊 𝐒ᴛᴀᴛs", callback_data="arc:ttt:stats", style="primary"),
+                _btn("🛑 𝐄ɴᴅ", callback_data="arc:ttt:end", style="danger"),
+            ])
+        else:
+            rows.append([
+                _btn("🔄 𝐏ʟᴀʏ 𝐀ɢᴀɪɴ", callback_data="arc:ttt:restart", style="success"),
+                _btn("📊 𝐒ᴛᴀᴛs", callback_data="arc:ttt:stats", style="primary"),
+                _btn("🛑 𝐄ɴᴅ", callback_data="arc:ttt:end", style="danger"),
+            ])
+        return InlineKeyboardMarkup(rows)
+
+    async def _ttt_send_new(self, reply_target, bot, g: TTTGame) -> None:
+        lb = await self._ttt_top3()
+        img = await render_ttt_board(
+            bot,
+            board=g.board,
+            x_id=g.x_id,
+            x_name=g.x_name,
+            o_id=g.o_id,
+            o_name=g.o_name,
+            score_x=g.score_x,
+            score_o=g.score_o,
+            turn=g.turn,
+            winner=g.winner,
+            win_line=g.win_line,
+            mode_label=self._ttt_mode_label(g),
+            leaderboard=lb,
+        )
+        cap = self._ttt_caption(g)
+        kb = self._ttt_kb(g)
+        if img:
+            sent = await reply_target.reply_photo(
+                photo=io.BytesIO(img),
+                caption=cap,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        else:
+            sent = await reply_target.reply_text(cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+        g.message_id = sent.message_id
+
+    async def _ttt_refresh(self, query, bot, g: TTTGame, extra_note: str = "") -> None:
+        lb = await self._ttt_top3()
+        img = await render_ttt_board(
+            bot,
+            board=g.board,
+            x_id=g.x_id,
+            x_name=g.x_name,
+            o_id=g.o_id,
+            o_name=g.o_name,
+            score_x=g.score_x,
+            score_o=g.score_o,
+            turn=g.turn,
+            winner=g.winner,
+            win_line=g.win_line,
+            mode_label=self._ttt_mode_label(g),
+            leaderboard=lb,
+        )
+        cap = self._ttt_caption(g, extra_note)
+        kb = self._ttt_kb(g)
+        try:
+            if img and query.message and query.message.photo:
+                await query.edit_message_media(
+                    media=InputMediaPhoto(media=io.BytesIO(img), caption=cap, parse_mode=ParseMode.HTML),
+                    reply_markup=kb,
+                )
+            elif query.message and query.message.photo:
+                await query.edit_message_caption(caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+            else:
+                await query.edit_message_text(cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except BadRequest:
+            pass
+
+    async def cmd_ttt(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.message
+        u = update.effective_user
+        chat = update.effective_chat
+        if not msg or not u or not chat:
+            return
+        diff = "hard"
+        if context.args and context.args[0].lower() in ("easy", "medium", "hard"):
+            diff = context.args[0].lower()
+        mode = "bot" if chat.type == "private" else "pvp"
+        g = self.ttt.create(chat.id, u.id, u.first_name or "Player", mode=mode, difficulty=diff)
+        await self._ttt_send_new(msg, context.bot, g)
+
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
         if not q or not q.data or not q.data.startswith("arc:"):
@@ -1018,6 +1196,12 @@ class ArcadeHandlers:
                     parse_mode=ParseMode.HTML,
                     reply_markup=self._rl_kb(run),
                 )
+                return
+            if target == "ttt":
+                await q.answer("Launching Live Tic-Tac-Toe!")
+                mode = "bot" if chat.type == "private" else "pvp"
+                g = self.ttt.create(chat.id, u.id, u.first_name or "Player", mode=mode, difficulty="hard")
+                await self._ttt_send_new(q.message, context.bot, g)
                 return
             if target == "battle_help":
                 await q.answer("Reply to any rival's message with /battle 100!", show_alert=True)
@@ -1787,4 +1971,144 @@ class ArcadeHandlers:
                     )
                 except BadRequest:
                     pass
+                return
+
+        # --- 8. Live-Board Tic-Tac-Toe Callbacks ---
+        if section == "ttt":
+            action = parts[2] if len(parts) > 2 else ""
+            g = self.ttt.get(chat.id)
+            if action == "noop":
+                await q.answer()
+                return
+            if action == "stats":
+                doc = await self.mongo.db.ttt_stats.find_one({"user_id": u.id}) or {}
+                w_cnt = int(doc.get("wins", 0))
+                l_cnt = int(doc.get("losses", 0))
+                d_cnt = int(doc.get("draws", 0))
+                await q.answer(f"📊 Your Tic-Tac-Toe Stats\nWins: {w_cnt}  •  Losses: {l_cnt}  •  Draws: {d_cnt}", show_alert=True)
+                return
+            if not g:
+                await q.answer("No active Tic-Tac-Toe match — run /ttt to start!", show_alert=True)
+                return
+            if action == "end":
+                if u.id not in (g.x_id, g.o_id):
+                    await q.answer("Only players in this match can end it!", show_alert=True)
+                    return
+                self.ttt.end(chat.id)
+                await q.answer("Tic-Tac-Toe ended.")
+                try:
+                    if q.message and q.message.photo:
+                        await q.edit_message_caption(
+                            caption=f"🛑 Tic-Tac-Toe ended by {mention_html(u.id, u.first_name or 'Player')}.",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    else:
+                        await q.edit_message_text(
+                            f"🛑 Tic-Tac-Toe ended by {mention_html(u.id, u.first_name or 'Player')}.",
+                            parse_mode=ParseMode.HTML,
+                        )
+                except BadRequest:
+                    pass
+                return
+            if action == "diff" and len(parts) >= 4:
+                if g.status != "waiting" or u.id != g.x_id:
+                    await q.answer("Only the match host can change AI difficulty in lobby!", show_alert=True)
+                    return
+                d = parts[3].lower()
+                if d in ("easy", "medium", "hard"):
+                    g.difficulty = d
+                    await q.answer(f"AI Difficulty set to {d.title()}")
+                    await self._ttt_refresh(q, context.bot, g)
+                return
+            if action == "vsbot":
+                if g.status != "waiting":
+                    await q.answer("Match already started!", show_alert=True)
+                    return
+                g.mode = "bot"
+                g.o_id = 0
+                g.o_name = "Olivia AI"
+                g.status = "playing"
+                g.turn = "X"
+                await q.answer(f"Playing vs Olivia ({g.difficulty.title()} AI)!")
+                await self._ttt_refresh(q, context.bot, g)
+                return
+            if action == "join":
+                if g.status != "waiting":
+                    await q.answer("Match already started!", show_alert=True)
+                    return
+                if u.id == g.x_id:
+                    await q.answer("You're already Player X! Tap Play vs Olivia or wait for a friend.", show_alert=True)
+                    return
+                g.mode = "pvp"
+                g.o_id = u.id
+                g.o_name = u.first_name or "Player"
+                g.status = "playing"
+                g.turn = "X"
+                await q.answer("Joined as ◯! Match started!")
+                await self._ttt_refresh(q, context.bot, g)
+                return
+            if action == "restart":
+                if u.id not in (g.x_id, g.o_id):
+                    await q.answer("Only players in this match can restart!", show_alert=True)
+                    return
+                g.reset_round(swap_starter=False)
+                await q.answer("New round started!")
+                await self._ttt_refresh(q, context.bot, g)
+                return
+            if action == "m" and len(parts) >= 4 and parts[3].isdigit():
+                cell = int(parts[3])
+                if g.status != "playing":
+                    await q.answer("Match finished! Tap Play Again.", show_alert=True)
+                    return
+                if g.board[cell]:
+                    await q.answer("That square is already taken!", show_alert=False)
+                    return
+                expected_uid = g.x_id if g.turn == "X" else g.o_id
+                if u.id != expected_uid:
+                    await q.answer("It's not your turn!", show_alert=True)
+                    return
+                mark = g.turn
+                if not g.play_move(cell, mark):
+                    await q.answer("Invalid move!", show_alert=False)
+                    return
+                await q.answer()
+
+                # Handle immediate win/draw after human move
+                if g.status == "finished":
+                    note = ""
+                    if g.winner == "X":
+                        await self._ttt_record(g.x_id, g.x_name, "win")
+                        if g.o_id > 0:
+                            await self._ttt_record(g.o_id, g.o_name, "loss")
+                        if g.mode == "pvp" or g.difficulty == "hard":
+                            await self._credit(g.x_id, g.x_name, TTT_WIN_REWARD)
+                            note = f"💰 <b>+{fmt_cents(TTT_WIN_REWARD)}</b> Wallet reward credited!"
+                    elif g.winner == "O":
+                        await self._ttt_record(g.o_id, g.o_name, "win")
+                        await self._ttt_record(g.x_id, g.x_name, "loss")
+                        if g.o_id > 0:
+                            await self._credit(g.o_id, g.o_name, TTT_WIN_REWARD)
+                            note = f"💰 <b>+{fmt_cents(TTT_WIN_REWARD)}</b> Wallet reward credited!"
+                    else:
+                        await self._ttt_record(g.x_id, g.x_name, "draw")
+                        if g.o_id > 0:
+                            await self._ttt_record(g.o_id, g.o_name, "draw")
+                    await self._ttt_refresh(q, context.bot, g, extra_note=note)
+                    return
+
+                # Update live board with human move first
+                await self._ttt_refresh(q, context.bot, g)
+
+                # If vs Olivia AI, play AI move smoothly right after!
+                if g.mode == "bot" and g.status == "playing" and g.turn == "O":
+                    await asyncio.sleep(0.35)
+                    ai_cell = choose_bot_move(list(g.board), g.difficulty, ai_mark="O")
+                    if ai_cell is not None:
+                        g.play_move(ai_cell, "O")
+                        if g.status == "finished":
+                            if g.winner == "O":
+                                await self._ttt_record(g.x_id, g.x_name, "loss")
+                            elif g.winner == "draw":
+                                await self._ttt_record(g.x_id, g.x_name, "draw")
+                        await self._ttt_refresh(q, context.bot, g)
                 return
