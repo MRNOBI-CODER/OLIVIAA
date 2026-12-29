@@ -149,28 +149,7 @@ class InlineGameHandlers:
             ]
         ])
 
-        # 4. OLIVIA 5-Game Web Arcade (Visual UNO, F1 Racer, Hoop Shot, Smashing Shapes, Hexa Glow)
-        web_text = (
-            f"<b>{stylize_ego('OLIVIA WEB ARCADE')}</b> — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "• 🃏 <b>Visual Animated UNO</b>\n"
-            "• 🏎️ <b>F1 Turbo Racer</b>  •  🏀 <b>Hoop Shot</b>\n"
-            "• 💎 <b>Smashing Shapes</b>  •  🔷 <b>Hexa Glow</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "<i>Tap any button below to play fullscreen!</i>"
-        )
-        web_kb = InlineKeyboardMarkup([
-            [
-                _btn("🃏 𝐕ɪsᴜᴀʟ 𝐔𝐍𝐎", url="https://mrnobi-coder.github.io/OLIVIAA/?game=uno", style="danger"),
-                _btn("🏎️ 𝐅1 𝐑ᴀᴄᴇʀ", url="https://mrnobi-coder.github.io/OLIVIAA/?game=f1", style="primary"),
-            ],
-            [
-                _btn("🏀 𝐇ᴏᴏᴘ 𝐒ʜᴏᴛ", url="https://mrnobi-coder.github.io/OLIVIAA/?game=hoop", style="success"),
-                _btn("🎮 𝐀ʟʟ 5 𝐆ᴀᴍᴇs", url="https://mrnobi-coder.github.io/OLIVIAA/", style="primary"),
-            ],
-        ])
-
-        # 5. Instant Coin Flip
+        # 4. Instant Coin Flip
         coin = random.choice(["🪙 HEADS", "🪙 TAILS"])
         coin_text = (
             f"<b>{stylize_ego('OLIVIA COIN FLIP')}</b>\n"
@@ -208,16 +187,6 @@ class InlineGameHandlers:
                     description="Secret-pick 1v1 duel with live score & instant rematch",
                     input_message_content=InputTextMessageContent(rps_text, parse_mode=ParseMode.HTML),
                     reply_markup=rps_kb,
-                ),
-            ),
-            (
-                "web arcade uno f1 racer hoop shot smash shapes hexa gamee",
-                InlineQueryResultArticle(
-                    id=f"web_arc_{uuid.uuid4().hex[:8]}",
-                    title="🎮 OLIVIA Web Arcade (UNO, F1 Racer, Hoop Shot +2)",
-                    description="Play 5 animated 60fps games fullscreen right in chat!",
-                    input_message_content=InputTextMessageContent(web_text, parse_mode=ParseMode.HTML),
-                    reply_markup=web_kb,
                 ),
             ),
             (
