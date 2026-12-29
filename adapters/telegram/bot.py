@@ -7,6 +7,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
+    InlineQueryHandler,
     ContextTypes,
     MessageHandler,
     filters,
@@ -14,6 +15,7 @@ from telegram.ext import (
 
 from adapters.telegram.dedupe import UpdateDeduplicator
 from adapters.telegram.arcade_handlers import ArcadeHandlers
+from adapters.telegram.inline_games import InlineGameHandlers
 from adapters.telegram.extra_handlers import ExtraHandlers
 from adapters.telegram.handlers import OliviaHandlers
 from adapters.telegram.mod_handlers import ModHandlers
@@ -305,6 +307,8 @@ def main() -> None:
     app.add_handler(CommandHandler("ttt", arcade.cmd_ttt))
     app.add_handler(CommandHandler("tictactoe", arcade.cmd_ttt))
     # Callbacks, group welcome & full multimodal handlers
+    app.add_handler(InlineQueryHandler(inline_games.handle_inline_query))
+    app.add_handler(CallbackQueryHandler(inline_games.handle_callback, pattern=r"^inl:"))
     app.add_handler(CallbackQueryHandler(arcade.handle_callback, pattern=r"^arc:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_callback))
     app.add_handler(ChatMemberHandler(handlers.handle_bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
