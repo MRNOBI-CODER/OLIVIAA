@@ -11,7 +11,7 @@ Color styles (Telegram Bot API 9.4, 100% free on updated Telegram clients):
 import inspect
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from adapters.telegram.ui.security import make_cb
 from modules.game.service import DEFAULT_CATALOG
@@ -46,6 +46,7 @@ def _btn(
     *,
     callback_data: str | None = None,
     url: str | None = None,
+    web_app: WebAppInfo | None = None,
     style: str | None = None,
 ) -> InlineKeyboardButton:
     """Build an InlineKeyboardButton with optional Bot API 9.4 color style ("primary", "success", "danger")."""
@@ -54,6 +55,8 @@ def _btn(
         kwargs["callback_data"] = callback_data
     if url is not None:
         kwargs["url"] = url
+    if web_app is not None:
+        kwargs["web_app"] = web_app
     if style in ("primary", "success", "danger"):
         if _HAS_NATIVE_STYLE:
             kwargs["style"] = style
