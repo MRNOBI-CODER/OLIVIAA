@@ -16,6 +16,7 @@ MEDIA_SLOTS = (
     "kiss_media",
     "heist_media",
     "logger_media",
+    "bounty_media",
 )
 
 
