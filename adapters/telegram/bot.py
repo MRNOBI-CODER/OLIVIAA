@@ -92,6 +92,7 @@ def main() -> None:
     handlers.tg_logger = tg_logger
     extra = ExtraHandlers(mongo=mongo, settings=settings, router=router)
     arcade = ArcadeHandlers(mongo=mongo, settings=settings, router=router)
+    inline_games = InlineGameHandlers(mongo=mongo, settings=settings)
     handlers.arcade = arcade
     mod = ModHandlers(mongo=mongo, settings=settings, started_at=handlers._started_at)
 
