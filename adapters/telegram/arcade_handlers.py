@@ -19,7 +19,7 @@ import io
 import logging
 import random
 
-from telegram import InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram import InlineKeyboardMarkup, InputMediaPhoto, Update, WebAppInfo
 from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
@@ -61,6 +61,7 @@ UNDERCOVER_IMPOSTOR_REWARD = 40_000   # $400
 UNO_WIN_REWARD = 35_000               # $350
 LUDO_WIN_REWARD = 30_000              # $300
 TTT_WIN_REWARD = 15_000               # $150
+WEB_ARCADE_URL = "https://mrnobi-coder.github.io/OLIVIAA/"
 LOBBY_TIMEOUT_SECONDS = 60
 
 
@@ -126,8 +127,18 @@ class ArcadeHandlers:
             "🏦 <i>Also live:</i> <b>/heist</b> (Team Vault) • <b>/quiz</b> (Anime Quiz) • <b>/game</b> (Economy)"
         )
 
-    def _hub_kb(self) -> InlineKeyboardMarkup:
+    def _web_btn(self, label: str, game: str = "", is_private: bool = False, style: str | None = "primary"):
+        url = f"{WEB_ARCADE_URL}?game={game}" if game else WEB_ARCADE_URL
+        if is_private:
+            return _btn(label, web_app=WebAppInfo(url=url), style=style)
+        return _btn(label, url=url, style=style)
+
+    def _hub_kb(self, is_private: bool = False) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([
+            [
+                self._web_btn("🎮 𝐖ᴇʙ 𝐀ʀᴄᴀᴅᴇ (5 𝐆ᴀᴍᴇs)", "", is_private=is_private, style="success"),
+                self._web_btn("🃏 𝐕ɪsᴜᴀʟ 𝐔𝐍𝐎", "uno", is_private=is_private, style="danger"),
+            ],
             [
                 _btn("🕵️ 𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ", callback_data="arc:launch:undercover", style="primary"),
                 _btn("🃏 𝐔𝐍𝐎", callback_data="arc:launch:uno", style="danger"),
@@ -152,7 +163,7 @@ class ArcadeHandlers:
         await update.message.reply_text(
             self._hub_text(),
             parse_mode=ParseMode.HTML,
-            reply_markup=self._hub_kb(),
+            reply_markup=self._hub_kb(is_private=bool(update.effective_chat and update.effective_chat.type == 'private')),
         )
 
     # ===================== 1. UNDERCOVER IMPOSTOR =====================
@@ -689,21 +700,23 @@ class ArcadeHandlers:
     async def cmd_uno(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not update.effective_chat:
             return
-        if update.effective_chat.type == "private":
-            await update.message.reply_text("🃏 UNO is a multiplayer group game — add me to a group and run /uno!")
-            return
-        u = update.effective_user
-        ok, msg, g = self.uno.create(update.effective_chat.id, u.id, u.first_name or "Player")
-        if not ok or not g:
-            await update.message.reply_text(f"⚠️ {msg}")
-            return
-        sent = await update.message.reply_text(
-            self._uno_lobby_text(g),
+        is_priv = update.effective_chat.type == "private"
+        rows = [
+            [self._web_btn("🃏 𝐏ʟᴀʏ 𝐕ɪsᴜᴀʟ 𝐔𝐍𝐎 (𝐖ᴇʙ)", "uno", is_private=is_priv, style="danger")],
+            [self._web_btn("🎮 𝐎ᴘᴇɴ 5-𝐆ᴀᴍᴇ 𝐖ᴇʙ 𝐀ʀᴄᴀᴅᴇ", "", is_private=is_priv, style="primary")],
+        ]
+        if not is_priv:
+            rows.append([_btn("💬 𝐒ᴛᴀʀᴛ 𝐆ʀᴏᴜᴘ 𝐂ʜᴀᴛ 𝐔𝐍𝐎", callback_data="arc:launch:uno", style="success")])
+        await update.message.reply_text(
+            f"🃏 <b>{stylize_ego('OLIVIA VISUAL UNO')}</b> — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "• <b>Animated Fullscreen Cards</b> with Wild Color Wheel &amp; UNO! button\n"
+            "• <b>Also inside Arcade:</b> F1 Turbo Racer, Hoop Shot, Smashing Shapes &amp; Hexa Glow\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "<i>Tap Play Visual UNO below to launch instantly!</i>",
             parse_mode=ParseMode.HTML,
-            reply_markup=self._uno_lobby_kb(g),
+            reply_markup=InlineKeyboardMarkup(rows),
         )
-        g.lobby_msg_id = sent.message_id
-        self._spawn(self._uno_lobby_timer(update.effective_chat.id, sent.message_id, context.bot))
 
     # ===================== 7. OLIVIA LUDO =====================
 
