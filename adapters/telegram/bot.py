@@ -303,7 +303,6 @@ def main() -> None:
     app.add_handler(CommandHandler("workseek", arcade.cmd_wordseek))
     app.add_handler(CommandHandler("ws", arcade.cmd_wordseek))
     app.add_handler(CommandHandler("redlight", arcade.cmd_redlight))
-    app.add_handler(CommandHandler("uno", arcade.cmd_uno))
     app.add_handler(CommandHandler("ludo", arcade.cmd_ludo))
     app.add_handler(CommandHandler("ttt", arcade.cmd_ttt))
     app.add_handler(CommandHandler("tictactoe", arcade.cmd_ttt))
