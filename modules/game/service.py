@@ -600,8 +600,7 @@ class GameService:
         await self._log_tx(creator_id, "bounty_set", -amount_cents, f"24h Bounty on {target_id}")
         return (
             True,
-            f"🎯 Bounty of ${amount_cents / 100:,.2f} placed on user `{target_id}` (valid 24h).\n"
-            "If unclaimed after 24 hours, the full amount is refunded to your Wallet.",
+            f"Bounty of ${amount_cents / 100:,.2f} placed (valid 24h). Full refund if unclaimed after 24 hours.",
         )
 
     async def refund_expired_bounties(self) -> list[dict[str, Any]]:
