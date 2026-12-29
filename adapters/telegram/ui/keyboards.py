@@ -194,6 +194,9 @@ def owner_media_kb(user_id: int, slots: dict) -> InlineKeyboardMarkup:
             _slot_btn("logger_media", "𝐋ᴏɢɢᴇʀ 𝐏ɪᴄ"),
         ],
         [
+            _slot_btn("bounty_media", "𝐁ᴏᴜɴᴛʏ 𝐏ɪᴄ"),
+        ],
+        [
             _btn("🗑 𝐑ᴇsᴇᴛ 𝐀ʟʟ", callback_data=make_cb(user_id, "om_reset_all"), style="danger"),
         ],
         [_btn("◀ 𝐎ᴡɴᴇʀ 𝐏ᴀɴᴇʟ", callback_data=make_cb(user_id, "owner", "home"))],
