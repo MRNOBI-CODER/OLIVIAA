@@ -302,6 +302,8 @@ def main() -> None:
     app.add_handler(CommandHandler("redlight", arcade.cmd_redlight))
     app.add_handler(CommandHandler("uno", arcade.cmd_uno))
     app.add_handler(CommandHandler("ludo", arcade.cmd_ludo))
+    app.add_handler(CommandHandler("ttt", arcade.cmd_ttt))
+    app.add_handler(CommandHandler("tictactoe", arcade.cmd_ttt))
     # Callbacks, group welcome & full multimodal handlers
     app.add_handler(CallbackQueryHandler(arcade.handle_callback, pattern=r"^arc:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_callback))
