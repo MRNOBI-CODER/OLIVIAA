@@ -19,7 +19,7 @@ import io
 import logging
 import random
 
-from telegram import InlineKeyboardMarkup, InputMediaPhoto, Update, WebAppInfo
+from telegram import InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
@@ -61,7 +61,6 @@ UNDERCOVER_IMPOSTOR_REWARD = 40_000   # $400
 UNO_WIN_REWARD = 35_000               # $350
 LUDO_WIN_REWARD = 30_000              # $300
 TTT_WIN_REWARD = 15_000               # $150
-WEB_ARCADE_URL = "https://mrnobi-coder.github.io/OLIVIAA/"
 LOBBY_TIMEOUT_SECONDS = 60
 
 
@@ -118,7 +117,6 @@ class ArcadeHandlers:
             "<b>Original &amp; Classic Group Games — Zero Lag, Real Wallet Rewards:</b>\n\n"
             "🕵️ <b>/undercover</b> — 3–8P Social Deduction (60s lobby, multi-round)\n"
             "🎤 <b>/battle [bet]</b> — 1v1 Roast Battle + Olivia Judge (Draw/Cancel refund)\n"
-            "🃏 <b>/uno</b> — Classic 2–6P UNO (+$350 Winner Reward)\n"
             "🎲 <b>/ludo</b> — Fast 2–4P Ludo Race (+$300 Winner Reward)\n"
             "🧠 <b>/kbc</b> — Desi KBC Hotseat ($100 → $10,000 + 3 Lifelines)\n"
             "🔤 <b>/wordseek</b> <i>(/workseek, /ws)</i> — Free &amp; Paid 2.5x Challenge\n"
@@ -127,21 +125,11 @@ class ArcadeHandlers:
             "🏦 <i>Also live:</i> <b>/heist</b> (Team Vault) • <b>/quiz</b> (Anime Quiz) • <b>/game</b> (Economy)"
         )
 
-    def _web_btn(self, label: str, game: str = "", is_private: bool = False, style: str | None = "primary"):
-        url = f"{WEB_ARCADE_URL}?game={game}" if game else WEB_ARCADE_URL
-        if is_private:
-            return _btn(label, web_app=WebAppInfo(url=url), style=style)
-        return _btn(label, url=url, style=style)
-
     def _hub_kb(self, is_private: bool = False) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([
             [
-                self._web_btn("🎮 𝐖ᴇʙ 𝐀ʀᴄᴀᴅᴇ (5 𝐆ᴀᴍᴇs)", "", is_private=is_private, style="success"),
-                self._web_btn("🃏 𝐕ɪsᴜᴀʟ 𝐔𝐍𝐎", "uno", is_private=is_private, style="danger"),
-            ],
-            [
+                _btn("❌ 𝐓ɪᴄ-𝐓ᴀᴄ-𝐓ᴏᴇ", callback_data="arc:launch:ttt", style="danger"),
                 _btn("🕵️ 𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ", callback_data="arc:launch:undercover", style="primary"),
-                _btn("🃏 𝐔𝐍𝐎", callback_data="arc:launch:uno", style="danger"),
             ],
             [
                 _btn("🎲 𝐋ᴜᴅᴏ", callback_data="arc:launch:ludo", style="success"),
@@ -152,7 +140,6 @@ class ArcadeHandlers:
                 _btn("🚦 𝐑ᴇᴅ-𝐋ɪɢʜᴛ ($100)", callback_data="arc:launch:redlight", style="danger"),
             ],
             [
-                _btn("❌ 𝐓ɪᴄ-𝐓ᴀᴄ-𝐓ᴏᴇ", callback_data="arc:launch:ttt", style="danger"),
                 _btn("💰 𝐄ᴄᴏɴᴏᴍʏ (/game)", callback_data="arc:econ"),
             ],
         ])
@@ -698,25 +685,7 @@ class ArcadeHandlers:
             logger.debug("UNO timer error: %s", e)
 
     async def cmd_uno(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message or not update.effective_user or not update.effective_chat:
-            return
-        is_priv = update.effective_chat.type == "private"
-        rows = [
-            [self._web_btn("🃏 𝐏ʟᴀʏ 𝐕ɪsᴜᴀʟ 𝐔𝐍𝐎 (𝐖ᴇʙ)", "uno", is_private=is_priv, style="danger")],
-            [self._web_btn("🎮 𝐎ᴘᴇɴ 5-𝐆ᴀᴍᴇ 𝐖ᴇʙ 𝐀ʀᴄᴀᴅᴇ", "", is_private=is_priv, style="primary")],
-        ]
-        if not is_priv:
-            rows.append([_btn("💬 𝐒ᴛᴀʀᴛ 𝐆ʀᴏᴜᴘ 𝐂ʜᴀᴛ 𝐔𝐍𝐎", callback_data="arc:launch:uno", style="success")])
-        await update.message.reply_text(
-            f"🃏 <b>{stylize_ego('OLIVIA VISUAL UNO')}</b> — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "• <b>Animated Fullscreen Cards</b> with Wild Color Wheel &amp; UNO! button\n"
-            "• <b>Also inside Arcade:</b> F1 Turbo Racer, Hoop Shot, Smashing Shapes &amp; Hexa Glow\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "<i>Tap Play Visual UNO below to launch instantly!</i>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
+        return
 
     # ===================== 7. OLIVIA LUDO =====================
 
