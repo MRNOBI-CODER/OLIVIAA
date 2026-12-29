@@ -1,4 +1,3 @@
-import re
 import asyncio
 import base64
 import html
