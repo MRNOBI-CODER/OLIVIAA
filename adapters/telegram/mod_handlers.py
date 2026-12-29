@@ -19,7 +19,9 @@ logger = logging.getLogger(__name__)
 _OLIVIA_RE = re.compile(r"\b(olivia|oliva|oliviya)\b", re.IGNORECASE)
 _MUTE_RE = re.compile(r"\b(mute|chup\s*kar|chup\s*kara|shant\s*kar)\b", re.IGNORECASE)
 _UNMUTE_RE = re.compile(r"\b(unmute|bolne\s*de|chhod\s*de)\b", re.IGNORECASE)
+_UNBAN_RE = re.compile(r"\b(unban|unblock|ban\s*hata)\b", re.IGNORECASE)
 _BAN_RE = re.compile(r"\b(ban|uda\s*de|nikal\s*bahar|block\s*kar)\b", re.IGNORECASE)
+_INFO_RE = re.compile(r"\b(info\s*nikal|info\s*bata|info\s*de|details?\s*nikal|details?\s*bata|kundli|iski\s*info|iska\s*info|iski\s*id|iska\s*id|profile\s*nikal)\b", re.IGNORECASE)
 _KICK_RE = re.compile(r"\b(kick|bhaga\s*de)\b", re.IGNORECASE)
 _DUR_MIN_RE = re.compile(r"(\d+)\s*(min|m|minute|minutes|mint)\b", re.IGNORECASE)
 _DUR_HR_RE = re.compile(r"(\d+)\s*(hr|h|hour|hours|ghanta|ghante)\b", re.IGNORECASE)
@@ -40,12 +42,16 @@ def detect_natural_mod_intent(text: str) -> tuple[str, int] | None:
         return None
     if _UNMUTE_RE.search(text):
         return ("unmute", 0)
+    if _UNBAN_RE.search(text):
+        return ("unban", 0)
+    if _INFO_RE.search(text):
+        return ("info", 0)
     if _BAN_RE.search(text):
         return ("ban", 0)
     if _KICK_RE.search(text):
         return ("kick", 0)
     if _MUTE_RE.search(text):
-        mins = 60
+        mins = 0
         m_min = _DUR_MIN_RE.search(text)
         m_hr = _DUR_HR_RE.search(text)
         if m_hr:
@@ -131,14 +137,16 @@ class ModHandlers:
             await update.message.reply_text("Kisi message pe reply karke `/ban [reason]` ya `/ban <user_id>` use kar.")
             return
         if await self._target_protected(chat.id, tid, context):
-            await update.message.reply_text("Cannot ban a Group Admin or Bot Owner.")
+            await update.message.reply_text("🚫 𝐀ᴄᴛɪᴏɴ 𝐃ᴇɴɪᴇᴅ — 𝐂ᴀɴɴᴏᴛ ʙᴀɴ ᴀ 𝐆ʀᴏᴜᴘ 𝐀ᴅᴍɪɴ.")
             return
         reason = " ".join(context.args[1:] if (not update.message.reply_to_message and len(context.args) > 1) else context.args).strip()
         try:
             await context.bot.ban_chat_member(chat_id=chat.id, user_id=tid)
             note = f"\n📝 Reason: {html.escape(reason)}" if reason else ""
+            actor = update.effective_user
+            by_str = f" 𝐁ʏ {_mention(actor.id, actor.first_name or 'Admin')}" if actor else ""
             await update.message.reply_text(
-                f"🔨 𝐁ᴀɴɴᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} has been banned from the group.{note}",
+                f"🔨 {_mention(tid, tname)} 𝐇ᴀs 𝐁ᴇᴇɴ 𝐁ᴀɴɴᴇᴅ{by_str}.{note}",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
@@ -154,8 +162,10 @@ class ModHandlers:
             return
         try:
             await context.bot.unban_chat_member(chat_id=chat.id, user_id=tid, only_if_banned=True)
+            actor = update.effective_user
+            by_str = f" 𝐁ʏ {_mention(actor.id, actor.first_name or 'Admin')}" if actor else ""
             await update.message.reply_text(
-                f"✅ 𝐔ɴʙᴀɴɴᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} has been unbanned and may rejoin.",
+                f"✅ {_mention(tid, tname)} 𝐇ᴀs 𝐁ᴇᴇɴ 𝐔ɴʙᴀɴɴᴇᴅ{by_str}.",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
@@ -170,13 +180,15 @@ class ModHandlers:
             await update.message.reply_text("Reply karke `/kick` ya `/kick <user_id>` use kar.")
             return
         if await self._target_protected(chat.id, tid, context):
-            await update.message.reply_text("Cannot kick a Group Admin or Bot Owner.")
+            await update.message.reply_text("🚫 𝐀ᴄᴛɪᴏɴ 𝐃ᴇɴɪᴇᴅ — 𝐂ᴀɴɴᴏᴛ ᴋɪᴄᴋ ᴀ 𝐆ʀᴏᴜᴘ 𝐀ᴅᴍɪɴ.")
             return
         try:
             await context.bot.ban_chat_member(chat_id=chat.id, user_id=tid)
             await context.bot.unban_chat_member(chat_id=chat.id, user_id=tid)
+            actor = update.effective_user
+            by_str = f" 𝐁ʏ {_mention(actor.id, actor.first_name or 'Admin')}" if actor else ""
             await update.message.reply_text(
-                f"👢 𝐊ɪᴄᴋᴇᴅ\n\n{_mention(tid, tname)} ko group se bahar nikal diya!",
+                f"👢 {_mention(tid, tname)} 𝐇ᴀs 𝐁ᴇᴇɴ 𝐊ɪᴄᴋᴇᴅ{by_str}.",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
@@ -188,27 +200,31 @@ class ModHandlers:
         chat = update.effective_chat
         tid, tname = self._extract_target(update, context)
         if not tid or not chat:
-            await update.message.reply_text("Reply karke `/mute [minutes]` ya `/mute <user_id> [minutes]` use kar (default 60 min).")
+            await update.message.reply_text("Reply karke `/mute` (permanent) ya `/mute <minutes>` use kar.")
             return
         if await self._target_protected(chat.id, tid, context):
-            await update.message.reply_text("Cannot mute a Group Admin or Bot Owner.")
+            await update.message.reply_text("🚫 𝐀ᴄᴛɪᴏɴ 𝐃ᴇɴɪᴇᴅ — 𝐂ᴀɴɴᴏᴛ ᴍᴜᴛᴇ ᴀ 𝐆ʀᴏᴜᴘ 𝐀ᴅᴍɪɴ.")
             return
-        mins = 60
+        mins: int | None = None
         dur_arg = context.args[1] if (not update.message.reply_to_message and len(context.args) >= 2) else (context.args[0] if (update.message.reply_to_message and context.args) else "")
         if dur_arg.isdigit():
             mins = max(1, min(10080, int(dur_arg)))
-        until = datetime.now(timezone.utc) + timedelta(minutes=mins)
         try:
-            await context.bot.restrict_chat_member(
-                chat_id=chat.id,
-                user_id=tid,
-                permissions=ChatPermissions(can_send_messages=False),
-                until_date=until,
-            )
-            await update.message.reply_text(
-                f"🔇 𝐌ᴜᴛᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} has been muted for {mins} minutes.",
-                parse_mode=ParseMode.HTML,
-            )
+            restrict_kwargs: dict = {
+                "chat_id": chat.id,
+                "user_id": tid,
+                "permissions": ChatPermissions(can_send_messages=False),
+            }
+            if mins is not None:
+                restrict_kwargs["until_date"] = datetime.now(timezone.utc) + timedelta(minutes=mins)
+            await context.bot.restrict_chat_member(**restrict_kwargs)
+            actor = update.effective_user
+            by_str = f" 𝐁ʏ {_mention(actor.id, actor.first_name or 'Admin')}" if actor else ""
+            if mins is not None:
+                reply_line = f"🔇 {_mention(tid, tname)} 𝐇ᴀs 𝐁ᴇᴇɴ 𝐌ᴜᴛᴇᴅ 𝐅ᴏʀ {mins} 𝐌ɪɴᴜᴛᴇs{by_str}."
+            else:
+                reply_line = f"🔇 {_mention(tid, tname)} 𝐇ᴀs 𝐁ᴇᴇɴ 𝐌ᴜᴛᴇᴅ{by_str}."
+            await update.message.reply_text(reply_line, parse_mode=ParseMode.HTML)
         except Exception as exc:
             await update.message.reply_text(f"❌ Mute fail hua (bot ko Restrict permission do): {str(exc)[:120]}")
 
@@ -237,8 +253,10 @@ class ModHandlers:
                     can_add_web_page_previews=True,
                 ),
             )
+            actor = update.effective_user
+            by_str = f" 𝐁ʏ {_mention(actor.id, actor.first_name or 'Admin')}" if actor else ""
             await update.message.reply_text(
-                f"🔊 𝐔ɴᴍᴜᴛᴇᴅ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n{_mention(tid, tname)} can now send messages again.",
+                f"🔊 {_mention(tid, tname)} 𝐇ᴀs 𝐁ᴇᴇɴ 𝐔ɴᴍᴜᴛᴇᴅ{by_str}.",
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
@@ -253,7 +271,7 @@ class ModHandlers:
             await update.message.reply_text("Reply karke `/warn [reason]` use kar (3 warns = 1h auto-mute).")
             return
         if await self._target_protected(chat.id, tid, context):
-            await update.message.reply_text("Cannot warn a Group Admin or Bot Owner.")
+            await update.message.reply_text("🚫 𝐀ᴄᴛɪᴏɴ 𝐃ᴇɴɪᴇᴅ — 𝐂ᴀɴɴᴏᴛ ᴡᴀʀɴ ᴀ 𝐆ʀᴏᴜᴘ 𝐀ᴅᴍɪɴ.")
             return
         res = await self.mongo.db.group_warns.find_one_and_update(
             {"chat_id": chat.id, "user_id": tid},
@@ -346,7 +364,10 @@ class ModHandlers:
         await msg.reply_text("\n".join(lines))
 
     async def cmd_ping(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message:
+        if not update.message or not update.effective_user:
+            return
+        # Strictly Owner-only /ping
+        if update.effective_user.id not in self.settings.owner_id_set:
             return
         t0 = time.monotonic()
         m = await update.message.reply_text("🏓 Pinging...")
@@ -356,10 +377,11 @@ class ModHandlers:
         mins, secs = divmod(rem, 60)
         ok = await self.mongo.ping()
         await m.edit_text(
-            f"🏓 𝐏ᴏɴɢ — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n\n"
+            f"🏓 𝐏ᴏɴɢ\n\n"
             f"⚡ Latency: {ms} ms\n"
             f"⏱ Uptime: {hrs}h {mins}m {secs}s\n"
-            f"🗄 MongoDB: {'🟢 Connected' if ok else '🔴 Down'}"
+            f"🗄 MongoDB: {'🟢 Connected' if ok else '🔴 Down'}\n\n"
+            f"𝐌ʏ 𝐇ᴏᴍᴇ 🏡 = @OLIVIAxHOME"
         )
 
     async def cmd_rules(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
