@@ -1,3 +1,4 @@
+import re
 import asyncio
 import base64
 import html
@@ -653,12 +654,12 @@ class OliviaHandlers:
             "mod": (
                 f"🛡 {title('help')} — Group Mod & Utilities\n\n"
                 "/ban / /unban — Ban or unban a user (reply or ID)\n"
-                "/mute [min] / /unmute — Mute or unmute a user (default 60m)\n"
+                "/mute [min] / /unmute — Mute permanently (or for [min] minutes)\n"
                 "/kick — Kick a user from the group\n"
                 "/warn / /unwarn — 3 warnings = automatic 1h mute\n"
                 "/pin / /unpin / /del — Pin, unpin, or delete messages\n"
                 "/rules / /setrules — View or set group rules\n"
-                "/id / /ping / /info — User/Chat IDs, latency & user info\n\n"
+                "/id / /info — User/Chat IDs & user info\n\n"
                 "Tip: Group Admins can also naturally reply and ask Olivia to ban or mute someone — she will confirm before acting."
             ),
         }
@@ -2471,11 +2472,14 @@ class OliviaHandlers:
                 act = pending["action"]
                 tid = pending["target_id"]
                 tname = pending["target_name"]
-                mins = pending.get("duration_min", 60)
+                mins = pending.get("duration_min", 0)
                 try:
                     if act == "ban":
                         await context.bot.ban_chat_member(chat_id=chat.id, user_id=tid)
                         done_ctx = f"Successfully banned {tname} from the group."
+                    elif act == "unban":
+                        await context.bot.unban_chat_member(chat_id=chat.id, user_id=tid, only_if_banned=True)
+                        done_ctx = f"Successfully unbanned {tname} in the group."
                     elif act == "kick":
                         await context.bot.ban_chat_member(chat_id=chat.id, user_id=tid)
                         await context.bot.unban_chat_member(chat_id=chat.id, user_id=tid)
@@ -2488,13 +2492,17 @@ class OliviaHandlers:
                         )
                         done_ctx = f"Successfully unmuted {tname}."
                     else:
-                        await context.bot.restrict_chat_member(
-                            chat_id=chat.id,
-                            user_id=tid,
-                            permissions=ChatPermissions(can_send_messages=False),
-                            until_date=datetime.now(timezone.utc) + timedelta(minutes=mins),
-                        )
-                        done_ctx = f"Successfully muted {tname} for {mins} minutes."
+                        rk = {
+                            "chat_id": chat.id,
+                            "user_id": tid,
+                            "permissions": ChatPermissions(can_send_messages=False),
+                        }
+                        if mins and mins > 0:
+                            rk["until_date"] = datetime.now(timezone.utc) + timedelta(minutes=mins)
+                            done_ctx = f"Successfully muted {tname} for {mins} minutes."
+                        else:
+                            done_ctx = f"Successfully muted {tname} permanently."
+                        await context.bot.restrict_chat_member(**rk)
                 except Exception as exc:
                     await msg.reply_text("Arre mujhse nahi ho paya, lagta hai mujhe group mein admin permission nahi mili hai.")
                     return True
@@ -2514,6 +2522,11 @@ class OliviaHandlers:
         intent = detect_natural_mod_intent(text)
         if not intent or not msg.reply_to_message or not msg.reply_to_message.from_user:
             return False
+
+        # Natural Info lookup ("Olivia iski info nikal") -> instant, no confirmation needed
+        if intent[0] == "info":
+            await self.cmd_pfp(update, context)
+            return True
 
         is_allowed = await self._is_admin(user.id)
         if not is_allowed:
@@ -2558,7 +2571,7 @@ class OliviaHandlers:
                     "whether they are sure they really want you to do it before you execute it. Never sound like a bot."
                 ),
                 history=[],
-                user_message=f"Admin {user.first_name} said: '{text}' targeting {target.first_name} (action: {act}{f' for {mins} min' if act == 'mute' else ''}).",
+                user_message=f"Admin {user.first_name} said: '{text}' targeting {target.first_name} (action: {act}{f' for {mins} min' if (act == 'mute' and mins > 0) else ' permanently' if act == 'mute' else ''}).",
             )
             ask = strip_ai_slop(r.text) or f"Sach mein {target.first_name} ko {act} kar du? Ek baar haan bol de fir kar deti hoon 👀"
         except Exception:
