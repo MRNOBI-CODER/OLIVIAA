@@ -9,13 +9,13 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from telegram import Update
+from telegram import InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
-from adapters.telegram.ui.card_maker import render_couple_card
+from adapters.telegram.ui.card_maker import render_bounty_template_card, render_couple_card, render_showroom_card
 from adapters.telegram.ui.effects import EFFECT_CONFETTI, EFFECT_FIRE, EFFECT_HEART, effect_kwargs
-from adapters.telegram.ui.keyboards import marry_kb, tod_kb
+from adapters.telegram.ui.keyboards import _btn, make_cb, marry_kb, tod_kb
 from adapters.telegram.ui.typography import fmt_cents, stylize_ego, title
 from config.settings import Settings
 from core.ai_router import AIRouter
@@ -148,7 +148,24 @@ class ExtraHandlers:
                 elif mtype == "video":
                     await message.reply_video(video=fid, caption=caption, **ek)
                 else:
-                    await message.reply_photo(photo=fid, caption=caption, **ek)
+                    bot = message.get_bot()
+                    card_bytes = None
+                    if item and bot:
+                        p_cents = int(item.get("price_cents", 0))
+                        p_str = fmt_cents(p_cents) if p_cents > 0 else ""
+                        s_str = fmt_cents(int(round(p_cents * 0.65))) if p_cents > 0 and item.get("category") in ("bikes", "cars") else ""
+                        card_bytes = await render_showroom_card(
+                            bot,
+                            fid,
+                            item_name=str(item.get("name") or "Collection Item"),
+                            category=str(item.get("category") or "COLLECTION"),
+                            price_str=p_str,
+                            sell_str=s_str,
+                        )
+                    if card_bytes:
+                        await message.reply_photo(photo=io.BytesIO(card_bytes), caption=caption, **ek)
+                    else:
+                        await message.reply_photo(photo=fid, caption=caption, **ek)
                 return
             except Exception as exc:
                 logger.debug("Item media send fallback (%s): %s", fid, exc)
@@ -215,6 +232,59 @@ class ExtraHandlers:
             try:
                 if dp_file_id:
                     await context.bot.send_photo(chat_id=cid, photo=dp_file_id, caption=caption, parse_mode=ParseMode.HTML)
+                else:
+                    await context.bot.send_message(chat_id=cid, text=caption, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+
+
+    async def _broadcast_global_bounty(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        target_id: int,
+        target_name: str,
+        target_username: str,
+        amount_cents: int,
+        creator_id: int,
+        creator_name: str,
+    ) -> None:
+        """Broadcast a Global Bounty Contract Card (with target live PFP) to ALL groups and ALL DM users."""
+        amt_str = fmt_cents(amount_cents)
+        uname_line = f"@{html.escape(target_username.lstrip('@'))}" if target_username else "None"
+        caption = (
+            f"<b>{stylize_ego('GLOBAL BOUNTY CONTRACT')}</b> — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Target:</b> {mention_html(target_id, target_name)}\n"
+            f"<b>Username:</b> {uname_line}  •  <b>ID:</b> <code>{target_id}</code>\n"
+            f"<b>Reward:</b> <b>{amt_str}</b> <i>(Wallet Payout)</i>\n"
+            f"<b>Placed By:</b> {mention_html(creator_id, creator_name)}\n"
+            f"<b>Validity:</b> 24 Hours\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "<i>Eliminate this target via <code>/kill</code> to claim the full bounty.</i>"
+        )
+
+        card_bytes = await render_bounty_template_card(
+            context.bot,
+            self.mongo,
+            target_id=target_id,
+            target_name=target_name,
+        )
+
+        grp_docs = await self.mongo.db.groups.find().to_list(length=500)
+        usr_docs = await self.mongo.db.users.find({"proactive_opt_out": {"$ne": True}}).to_list(length=1000)
+        targets = list(dict.fromkeys([d["chat_id"] for d in grp_docs] + [d["user_id"] for d in usr_docs]))
+
+        cached_fid: str | None = None
+        for cid in targets:
+            try:
+                if cached_fid:
+                    await context.bot.send_photo(chat_id=cid, photo=cached_fid, caption=caption, parse_mode=ParseMode.HTML)
+                elif card_bytes:
+                    sent = await context.bot.send_photo(
+                        chat_id=cid, photo=io.BytesIO(card_bytes), caption=caption, parse_mode=ParseMode.HTML
+                    )
+                    if sent and sent.photo:
+                        cached_fid = sent.photo[-1].file_id
                 else:
                     await context.bot.send_message(chat_id=cid, text=caption, parse_mode=ParseMode.HTML)
             except Exception:
@@ -369,14 +439,27 @@ class ExtraHandlers:
         bank_str = fmt_cents(acc.get("bank_cents", 0)) if acc.get("bank_opened") else "Not Opened (Use /bank)"
         net_str = fmt_cents(acc.get("wallet_cents", 0) + acc.get("bank_cents", 0))
         status_str = "☠️ Dead (Use /revive)" if acc.get("is_dead") else "✅ Alive"
+        uid_btn = update.effective_user.id
+        kb = InlineKeyboardMarkup([
+            [
+                _btn("🏦 𝐁ᴀɴᴋ", callback_data=make_cb(uid_btn, "bank"), style="primary"),
+                _btn("🛒 𝐒ʜᴏᴘ", callback_data=make_cb(uid_btn, "shop", "protection"), style="success"),
+            ],
+            [
+                _btn("🚘 𝐆ᴀʀᴀɢᴇ", callback_data=make_cb(uid_btn, "garage")),
+                _btn("🕹️ 𝐀ʀᴄᴀᴅᴇ", callback_data="arc:hub"),
+            ],
+        ])
         await msg.reply_text(
-            f"💳 <b>𝐁ᴀʟᴀɴᴄᴇ</b> — {mention_html(target_id, display_name)}\n\n"
-            f"💰 𝐖ᴀʟʟᴇᴛ: <b>{wallet_str}</b>\n"
-            f"🏦 𝐁ᴀɴᴋ: <b>{bank_str}</b>\n"
-            f"💎 𝐍ᴇᴛ 𝐖ᴏʀᴛʜ: <b>{net_str}</b>\n"
-            f"🔫 𝐊ɪʟʟꜱ: {acc.get('kills', 0)} | 💸 𝐑ᴏʙꜱ: {acc.get('robs', 0)}\n"
-            f"🛡 𝐒ᴛᴀᴛᴜꜱ: {status_str}",
+            f"💳 <b>{stylize_ego('ACCOUNT BALANCE')}</b> — {mention_html(target_id, display_name)}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>Wallet:</b> {wallet_str}\n"
+            f"• <b>Bank:</b> {bank_str}\n"
+            f"• <b>Net Worth:</b> <b>{net_str}</b>\n"
+            f"• <b>Record:</b> {acc.get('kills', 0)} Kills  |  {acc.get('robs', 0)} Robs\n"
+            f"• <b>Status:</b> {status_str}",
             parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
 
     async def cmd_deposit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -552,22 +635,97 @@ class ExtraHandlers:
     async def cmd_bounty(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        target, _ = await self._resolve_target(update, context)
-        if not target or not context.args:
-            cnt = await self.mongo.db.bounties.count_documents({"status": "active"})
-            await update.message.reply_text(
-                f"🎯 Active Bounties: {cnt}\n"
-                f"Set bounty: reply karke `/bounty <amount>` ya `/bounty <user_id> <amount>`\n"
-                f"(Min {fmt_cents(BOUNTY_MIN_CENTS)}, Wallet se katega, 24h valid — unclaimed hone par auto-refund!)"
+        msg = update.message
+        uid = update.effective_user.id
+        target_id, target_name = await self._resolve_target(update, context)
+
+        # No target provided -> Show clean Global Active Bounties Board
+        if not target_id:
+            now = datetime.now(timezone.utc)
+            active = await self.mongo.db.bounties.find(
+                {"status": "active", "expires_at": {"$gt": now}}
+            ).sort("amount_cents", -1).limit(8).to_list(length=8)
+            rows = []
+            for idx, b in enumerate(active, 1):
+                tid = int(b["target_id"])
+                acc = await self.mongo.db.game_accounts.find_one({"user_id": tid})
+                tname = str((acc or {}).get("name") or f"User {tid}")
+                exp = b.get("expires_at")
+                hrs_left = max(1, int((exp.replace(tzinfo=timezone.utc) - now).total_seconds() // 3600)) if exp else 24
+                rows.append(f"{idx}. {mention_html(tid, tname)} — <b>{fmt_cents(int(b['amount_cents']))}</b> <i>({hrs_left}h left)</i>")
+            board_txt = "\n".join(rows) if rows else "<i>No active bounty contracts right now.</i>"
+            kb = InlineKeyboardMarkup([
+                [
+                    _btn("🚨 𝐀ᴜᴛᴏ 𝐖ᴀɴᴛᴇᴅ", callback_data=make_cb(uid, "wanted_info"), style="danger"),
+                    _btn("🏆 𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ", callback_data=make_cb(uid, "rank", "wealth"), style="primary"),
+                ],
+                [_btn("🎮 𝐆ᴀᴍᴇ 𝐂ᴇɴᴛᴇʀ", callback_data=make_cb(uid, "game"))],
+            ])
+            await msg.reply_text(
+                f"🎯 <b>{stylize_ego('GLOBAL BOUNTY BOARD')}</b> — 𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"{board_txt}\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "<b>How to Place a Global Contract:</b>\n"
+                "• Reply with <code>/bounty</code> <i>(auto $1,000)</i> or <code>/bounty 2500</code>\n"
+                "• Or <code>/bounty @username 1500</code> / <code>/bounty user_id 1500</code>\n"
+                "<i>Deducted from Wallet • 24h auto-refund if unclaimed.</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
             )
             return
-        amt_str = context.args[1] if (update.message.reply_to_message is None and len(context.args) >= 2) else context.args[0]
-        cents = _parse_cents_arg(amt_str)
-        if cents is None:
-            await update.message.reply_text("Valid amount daal.")
+
+        # Determine amount: auto $1,000 (BOUNTY_MIN_CENTS) if omitted!
+        cents = BOUNTY_MIN_CENTS
+        if msg.reply_to_message:
+            if context.args:
+                parsed = _parse_cents_arg(context.args[0])
+                if parsed is None:
+                    await msg.reply_text("Please enter a valid positive amount (minimum $1,000).")
+                    return
+                cents = parsed
+        else:
+            if len(context.args) >= 2:
+                parsed = _parse_cents_arg(context.args[1])
+                if parsed is None:
+                    await msg.reply_text("Please enter a valid positive amount (minimum $1,000).")
+                    return
+                cents = parsed
+
+        ok, res_msg = await self.game.create_bounty(uid, target_id, cents)
+        if not ok:
+            await msg.reply_text(f"⚠️ {res_msg}")
             return
-        _, msg = await self.game.create_bounty(update.effective_user.id, target, cents)
-        await update.message.reply_text(msg)
+
+        # Resolve target username for Global Bounty Card
+        target_username = ""
+        if msg.reply_to_message and msg.reply_to_message.from_user and msg.reply_to_message.from_user.id == target_id:
+            target_username = msg.reply_to_message.from_user.username or ""
+        if not target_username:
+            udoc = await self.mongo.db.users.find_one({"user_id": target_id})
+            target_username = str((udoc or {}).get("username") or "")
+
+        is_private = bool(update.effective_chat and update.effective_chat.type == "private")
+        await msg.reply_text(
+            f"🎯 <b>{stylize_ego('GLOBAL BOUNTY PLACED')}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>Target:</b> {mention_html(target_id, target_name)}\n"
+            f"• <b>Reward:</b> <b>{fmt_cents(cents)}</b> (24h Valid)\n"
+            f"• <b>Broadcast:</b> Alerting all groups &amp; players globally.",
+            parse_mode=ParseMode.HTML,
+            **effect_kwargs(EFFECT_FIRE, is_private),
+        )
+        asyncio.create_task(
+            self._broadcast_global_bounty(
+                context=context,
+                target_id=target_id,
+                target_name=target_name,
+                target_username=target_username,
+                amount_cents=cents,
+                creator_id=uid,
+                creator_name=update.effective_user.first_name or "Player",
+            )
+        )
 
     async def cmd_lottery(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
@@ -580,63 +738,131 @@ class ExtraHandlers:
     async def cmd_stats(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        acc = await self.game.get_or_create_account(update.effective_user.id, update.effective_user.first_name or "")
+        u = update.effective_user
+        acc = await self.game.get_or_create_account(u.id, u.first_name or "")
         wanted_tag = (
-            f"🚨 {stylize_ego('Auto Wanted')} ({fmt_cents(acc.get('auto_wanted_prize_cents', 0))})"
+            f"Auto Wanted ({fmt_cents(acc.get('auto_wanted_prize_cents', 0))})"
             if acc.get("auto_wanted")
             else "Clean"
         )
+        bank_str = fmt_cents(acc["bank_cents"]) if acc.get("bank_opened") else "Closed (/bank)"
+        kb = InlineKeyboardMarkup([
+            [
+                _btn("🏦 𝐁ᴀɴᴋ", callback_data=make_cb(u.id, "bank"), style="primary"),
+                _btn("🚘 𝐆ᴀʀᴀɢᴇ", callback_data=make_cb(u.id, "garage"), style="success"),
+            ],
+            [
+                _btn("🕹️ 𝐀ʀᴄᴀᴅᴇ", callback_data="arc:hub"),
+                _btn("🏆 𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ", callback_data=make_cb(u.id, "rank", "wealth")),
+            ],
+        ])
         await update.message.reply_text(
-            f"📊 {stylize_ego('Stats')} — {update.effective_user.first_name}\n\n"
-            f"Wallet: {fmt_cents(acc['wallet_cents'])}\n"
-            f"Bank: {fmt_cents(acc['bank_cents']) if acc.get('bank_opened') else 'Closed (/bank)'}\n"
-            f"Kills: {acc['kills']} | Robs: {acc.get('robs', 0)} | Streak: {acc['kill_streak']} | Deaths: {acc['deaths']}\n"
-            f"Status: {wanted_tag}\n"
-            f"Quiz Wins: {acc.get('quiz_wins', 0)} | Garage: {len(acc.get('vehicles', []))}/{MAX_VEHICLES}"
+            f"📊 <b>{stylize_ego('PLAYER STATS')}</b> — {mention_html(u.id, u.first_name or 'Player')}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>Wallet:</b> {fmt_cents(acc['wallet_cents'])}\n"
+            f"• <b>Bank:</b> {bank_str}\n"
+            f"• <b>Combat:</b> {acc['kills']} Kills  |  {acc.get('robs', 0)} Robs  |  {acc['kill_streak']} Streak  |  {acc['deaths']} Deaths\n"
+            f"• <b>Status:</b> {wanted_tag}\n"
+            f"• <b>Progress:</b> {acc.get('quiz_wins', 0)} Quiz Wins  |  Garage {len(acc.get('vehicles', []))}/{MAX_VEHICLES}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
 
     async def cmd_inventory(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        acc = await self.game.get_or_create_account(update.effective_user.id)
+        u = update.effective_user
+        acc = await self.game.get_or_create_account(u.id)
         inv = {k: v for k, v in acc.get("inventory", {}).items() if v > 0}
         lines = []
         for k, v in inv.items():
             it = await self.game.get_catalog_item(k)
-            label = it["name"] if it else k
-            lines.append(f"• {label} (ID: `{k}`) — x{v}")
-        body = "\n".join(lines) or "Your Inventory is empty. Browse `/shop` to purchase items."
-        await update.message.reply_text(f"🎒 {stylize_ego('Inventory')}\n\n{body}\n\nGift bhejne ke liye: `/gift <item_id>` (reply karke)")
+            label = html.escape(str(it["name"] if it else k))
+            lines.append(f"• {label} — <code>{html.escape(str(k))}</code>  (x{v})")
+        body = "\n".join(lines) or "<i>Your inventory is empty. Browse Shop to purchase items.</i>"
+        kb = InlineKeyboardMarkup([
+            [
+                _btn("🛒 𝐎ᴘᴇɴ 𝐒ʜᴏᴘ", callback_data=make_cb(u.id, "shop", "protection"), style="success"),
+                _btn("🚘 𝐆ᴀʀᴀɢᴇ", callback_data=make_cb(u.id, "garage"), style="primary"),
+            ],
+            [
+                _btn("🎁 𝐆ɪғᴛ 𝐕ᴀᴜʟᴛ", callback_data=make_cb(u.id, "vault")),
+                _btn("🎮 𝐆ᴀᴍᴇ 𝐂ᴇɴᴛᴇʀ", callback_data=make_cb(u.id, "game")),
+            ],
+        ])
+        await update.message.reply_text(
+            f"🎒 <b>{stylize_ego('INVENTORY')}</b> — {mention_html(u.id, u.first_name or 'Player')}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"{body}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "<i>Gift an item: reply with <code>/gift &lt;item_id&gt;</code></i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
 
     async def cmd_garage(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        acc = await self.game.get_or_create_account(update.effective_user.id)
+        u = update.effective_user
+        acc = await self.game.get_or_create_account(u.id)
         vehs = acc.get("vehicles", [])
         bikes = [v for v in vehs if v.get("category") == "bikes" or str(v.get("id", "")).startswith("bike_")]
         cars = [v for v in vehs if v not in bikes]
-        b_txt = "\n".join(f"  • {v['name']} — ID: `{v.get('id', '-')}`" for v in bikes) or "  • No bikes owned"
-        c_txt = "\n".join(f"  • {v['name']} — ID: `{v.get('id', '-')}`" for v in cars) or "  • No cars owned"
+        b_txt = "\n".join(
+            f"  › {html.escape(str(v['name']))} — <code>{html.escape(str(v.get('id', '-')))}</code>"
+            for v in bikes
+        ) or "  <i>None owned</i>"
+        c_txt = "\n".join(
+            f"  › {html.escape(str(v['name']))} — <code>{html.escape(str(v.get('id', '-')))}</code>"
+            for v in cars
+        ) or "  <i>None owned</i>"
+        kb = InlineKeyboardMarkup([
+            [
+                _btn("🏍 𝐁ᴜʏ 𝐁ɪᴋᴇs", callback_data=make_cb(u.id, "shop", "bikes"), style="primary"),
+                _btn("🚘 𝐁ᴜʏ 𝐂ᴀʀs", callback_data=make_cb(u.id, "shop", "cars"), style="success"),
+            ],
+            [
+                _btn("🎒 𝐈ɴᴠᴇɴᴛᴏʀʏ", callback_data=make_cb(u.id, "inventory")),
+                _btn("🎮 𝐆ᴀᴍᴇ 𝐂ᴇɴᴛᴇʀ", callback_data=make_cb(u.id, "game")),
+            ],
+        ])
         await update.message.reply_text(
-            f"🚘 {stylize_ego('Garage')} ({len(vehs)}/{MAX_VEHICLES})\n\n"
-            f"🏍 {stylize_ego('Bikes')} ({len(bikes)}):\n{b_txt}\n\n"
-            f"🚘 {stylize_ego('Cars')} ({len(cars)}):\n{c_txt}\n\n"
-            "Gift bhejne ke liye: `/gift <item_id>` (reply karke)\n"
-            "Sell karne ke liye (65% cash): `/sell <item_id>`"
+            f"🚘 <b>{stylize_ego('SHOWROOM GARAGE')}</b> ({len(vehs)}/{MAX_VEHICLES}) — {mention_html(u.id, u.first_name or 'Player')}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>{stylize_ego('Bikes')} ({len(bikes)}):</b>\n{b_txt}\n\n"
+            f"<b>{stylize_ego('Cars')} ({len(cars)}):</b>\n{c_txt}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "<i>Gift: reply with <code>/gift &lt;id&gt;</code>  •  Sell (65%): <code>/sell &lt;id&gt;</code></i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
 
     async def cmd_vault(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not await self._game_allowed(update):
             return
-        acc = await self.game.get_or_create_account(update.effective_user.id)
+        u = update.effective_user
+        acc = await self.game.get_or_create_account(u.id)
         vault = {k: v for k, v in acc.get("gift_vault", {}).items() if v > 0}
         lines = []
         for k, v in vault.items():
             it = await self.game.get_catalog_item(k)
-            label = it["name"] if it else k
-            lines.append(f"• {label} (ID: `{k}`) — x{v}")
-        body = "\n".join(lines) or "Your Gift Vault is empty."
-        await update.message.reply_text(f"🎁 {stylize_ego('Gift Vault')}\n\n{body}")
+            label = html.escape(str(it["name"] if it else k))
+            lines.append(f"• {label} — <code>{html.escape(str(k))}</code>  (x{v})")
+        body = "\n".join(lines) or "<i>Your Gift Vault is empty.</i>"
+        kb = InlineKeyboardMarkup([
+            [
+                _btn("🛒 𝐆ɪғᴛ 𝐒ʜᴏᴘ", callback_data=make_cb(u.id, "shop", "gifts"), style="success"),
+                _btn("🎒 𝐈ɴᴠᴇɴᴛᴏʀʏ", callback_data=make_cb(u.id, "inventory"), style="primary"),
+            ],
+            [_btn("🎮 𝐆ᴀᴍᴇ 𝐂ᴇɴᴛᴇʀ", callback_data=make_cb(u.id, "game"))],
+        ])
+        await update.message.reply_text(
+            f"🎁 <b>{stylize_ego('GIFT VAULT')}</b> — {mention_html(u.id, u.first_name or 'Player')}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"{body}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
 
     # ---------- Owner Shop Catalog Commands (/additem, /delitem, /setitempic) ----------
 
