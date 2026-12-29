@@ -35,6 +35,7 @@ TEMPLATE_SLOTS: dict[str, list[tuple[float, float, float]]] = {
 
 # In-memory cache of downloaded template bytes keyed by Telegram file_id (fast <50ms renders)
 _TEMPLATE_CACHE: dict[str, bytes] = {}
+_PFP_CACHE: dict[int, bytes] = {}
 
 
 def mention_html(user_id: int | str, name: str = "User") -> str:
@@ -61,15 +62,22 @@ async def _fetch_file_bytes(bot: Any, file_id: str) -> bytes | None:
     return None
 
 
-async def _fetch_user_pfp_bytes(bot: Any, user_id: int) -> bytes | None:
+async def _fetch_user_pfp_bytes(bot: Any, user_id: int, use_cache: bool = False) -> bytes | None:
     if not user_id or user_id <= 0:
         return None
+    if use_cache and user_id in _PFP_CACHE:
+        return _PFP_CACHE[user_id]
     try:
         photos = await bot.get_user_profile_photos(user_id=user_id, limit=1)
         if photos and photos.photos and photos.photos[0]:
             best = photos.photos[0][-1]
             tg_file = await bot.get_file(best.file_id)
-            return bytes(await tg_file.download_as_bytearray())
+            raw = bytes(await tg_file.download_as_bytearray())
+            if raw:
+                if len(_PFP_CACHE) > 60:
+                    _PFP_CACHE.clear()
+                _PFP_CACHE[user_id] = raw
+            return raw
     except Exception as exc:
         logger.debug("PFP fetch skipped for user %s: %s", user_id, exc)
     return None
@@ -487,3 +495,262 @@ async def render_showroom_card(
     if not raw:
         return None
     return await asyncio.to_thread(render_showroom_card_bytes, raw, item_name, category, price_str, sell_str)
+
+
+def render_ttt_board_bytes(
+    board: list[str],
+    x_name: str,
+    o_name: str,
+    score_x: int = 0,
+    score_o: int = 0,
+    turn: str = "X",
+    winner: str = "",
+    win_line: tuple[int, int, int] | None = None,
+    mode_label: str = "HARD AI",
+    x_pfp: bytes | None = None,
+    o_pfp: bytes | None = None,
+    leaderboard: list[tuple[str, int]] | None = None,
+) -> bytes | None:
+    """Render live 1000x620 Obsidian-Crimson-Gold Tic-Tac-Toe Board Image (upgraded Axiom-style live HUD)."""
+    try:
+        from PIL import Image, ImageDraw, ImageFilter
+    except ImportError:
+        return None
+
+    try:
+        W, H = 1000, 620
+        bg = Image.new("RGBA", (W, H), (17, 11, 20, 255))
+        draw = ImageDraw.Draw(bg)
+
+        # Outer luxury frame (clean dark obsidian canvas, zero corner bleed)
+        draw.rounded_rectangle((14, 14, W - 14, H - 14), radius=24, fill=(22, 14, 26, 255), outline=(128, 82, 102, 185), width=2)
+
+        # ---- LEFT SIDE: 3x3 BOARD ----
+        bx0, by0 = 36, 42
+        board_sz = 536
+        draw.rounded_rectangle(
+            (bx0, by0, bx0 + board_sz, by0 + board_sz),
+            radius=22,
+            fill=(28, 18, 34, 255),
+            outline=(92, 56, 78, 180),
+            width=2,
+        )
+
+        pad = 22
+        gap = 16
+        cell_sz = (board_sz - pad * 2 - gap * 2) // 3
+
+        # Separate glow layer for neon X, O, and winning strike-through
+        glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow)
+
+        cell_centers: list[tuple[int, int]] = []
+        win_set = set(win_line) if win_line else set()
+
+        for idx in range(9):
+            r, c = divmod(idx, 3)
+            cx1 = bx0 + pad + c * (cell_sz + gap)
+            cy1 = by0 + pad + r * (cell_sz + gap)
+            cx2 = cx1 + cell_sz
+            cy2 = cy1 + cell_sz
+            mx, my = (cx1 + cx2) // 2, (cy1 + cy2) // 2
+            cell_centers.append((mx, my))
+
+            mark = board[idx] if idx < len(board) else ""
+            if idx in win_set:
+                tile_fill = (52, 34, 44, 255)
+                tile_out = (232, 192, 104, 240)
+            elif mark == "X":
+                tile_fill = (44, 22, 34, 255)
+                tile_out = (175, 42, 72, 175)
+            elif mark == "O":
+                tile_fill = (20, 40, 36, 255)
+                tile_out = (34, 175, 124, 175)
+            else:
+                tile_fill = (38, 25, 46, 255)
+                tile_out = (74, 48, 86, 150)
+
+            draw.rounded_rectangle((cx1, cy1, cx2, cy2), radius=18, fill=tile_fill, outline=tile_out, width=2)
+
+            if mark == "X":
+                off = int(cell_sz * 0.27)
+                # Glow stroke
+                gdraw.line((mx - off, my - off, mx + off, my + off), fill=(255, 58, 96, 210), width=18)
+                gdraw.line((mx + off, my - off, mx - off, my + off), fill=(255, 58, 96, 210), width=18)
+                # Crisp foreground X
+                draw.line((mx - off, my - off, mx + off, my + off), fill=(255, 78, 112, 255), width=13)
+                draw.line((mx + off, my - off, mx - off, my + off), fill=(255, 78, 112, 255), width=13)
+                # Rounded end caps
+                for ex, ey in ((mx - off, my - off), (mx + off, my + off), (mx + off, my - off), (mx - off, my + off)):
+                    draw.ellipse((ex - 6, ey - 6, ex + 6, ey + 6), fill=(255, 110, 138, 255))
+            elif mark == "O":
+                rad = int(cell_sz * 0.30)
+                gdraw.ellipse((mx - rad, my - rad, mx + rad, my + rad), outline=(28, 232, 154, 200), width=17)
+                draw.ellipse((mx - rad, my - rad, mx + rad, my + rad), outline=(44, 238, 166, 255), width=12)
+
+        # Winning gold neon strike-through line
+        if win_line and len(win_line) == 3:
+            p1 = cell_centers[win_line[0]]
+            p2 = cell_centers[win_line[2]]
+            gdraw.line((p1[0], p1[1], p2[0], p2[1]), fill=(250, 210, 108, 230), width=16)
+            draw.line((p1[0], p1[1], p2[0], p2[1]), fill=(255, 234, 165, 255), width=8)
+
+        # Composite blurred neon glow cleanly
+        glow_blur = glow.filter(ImageFilter.GaussianBlur(radius=9))
+        bg = Image.alpha_composite(bg, glow_blur)
+        draw = ImageDraw.Draw(bg)
+
+        # Re-draw crisp symbols on top of glow so edges stay razor-sharp
+        for idx in range(9):
+            mark = board[idx] if idx < len(board) else ""
+            mx, my = cell_centers[idx]
+            if mark == "X":
+                off = int(cell_sz * 0.27)
+                draw.line((mx - off, my - off, mx + off, my + off), fill=(255, 86, 118, 255), width=12)
+                draw.line((mx + off, my - off, mx - off, my + off), fill=(255, 86, 118, 255), width=12)
+            elif mark == "O":
+                rad = int(cell_sz * 0.30)
+                draw.ellipse((mx - rad, my - rad, mx + rad, my + rad), outline=(54, 242, 172, 255), width=12)
+        if win_line and len(win_line) == 3:
+            p1, p2 = cell_centers[win_line[0]], cell_centers[win_line[2]]
+            draw.line((p1[0], p1[1], p2[0], p2[1]), fill=(255, 236, 170, 255), width=7)
+
+        # ---- RIGHT SIDE: LIVE HUD PANEL ----
+        rx1, rx2 = 594, W - 34
+        f_title = _load_font(22, bold=True)
+        f_pill = _load_font(14, bold=True)
+        f_pname = _load_font(20, bold=True)
+        f_psub = _load_font(14, bold=False)
+        f_score = _load_font(28, bold=True)
+        f_status = _load_font(20, bold=True)
+        f_lb_hdr = _load_font(14, bold=True)
+        f_lb = _load_font(16, bold=False)
+        f_foot = _load_font(14, bold=False)
+
+        draw.text((rx1, 44), "OLIVIA TIC-TAC-TOE", fill=(246, 238, 242, 255), font=f_title)
+        # Mode pill
+        pill_txt = (mode_label or "HARD AI").upper()[:12]
+        pb = draw.textbbox((0, 0), pill_txt, font=f_pill)
+        pw = (pb[2] - pb[0]) + 22
+        draw.rounded_rectangle((rx2 - pw, 44, rx2, 70), radius=13, fill=(140, 24, 52, 240), outline=(218, 180, 98, 200), width=1)
+        draw.text((rx2 - pw + 11, 49), pill_txt, fill=(255, 245, 230, 255), font=f_pill)
+
+        # Player X Card
+        def _draw_player_card(y1: int, name: str, mark: str, score: int, active: bool, pfp_b: bytes | None):
+            y2 = y1 + 84
+            accent = (255, 78, 112, 255) if mark == "X" else (44, 238, 166, 255)
+            border = accent if active else (84, 56, 76, 165)
+            fill = (42, 22, 34, 245) if (active and mark == "X") else (22, 42, 38, 245) if (active and mark == "O") else (32, 21, 38, 235)
+            draw.rounded_rectangle((rx1, y1, rx2, y2), radius=16, fill=fill, outline=border, width=2 if active else 1)
+
+            av_d = 54
+            av = _crop_circle_avatar(pfp_b, name, av_d)
+            bg.alpha_composite(av, (rx1 + 14, y1 + 15))
+            draw.ellipse((rx1 + 13, y1 + 14, rx1 + 15 + av_d, y1 + 16 + av_d), outline=accent, width=2)
+
+            clean_n = ((name or "Player").strip() or "Player")[:16]
+            draw.text((rx1 + 80, y1 + 17), clean_n, fill=(248, 244, 246, 255), font=f_pname)
+            sub = f"Playing {mark}" + ("  •  Active" if active else "")
+            draw.text((rx1 + 80, y1 + 48), sub, fill=accent if active else (175, 162, 174, 255), font=f_psub)
+
+            s_txt = str(score)
+            sb = draw.textbbox((0, 0), s_txt, font=f_score)
+            draw.text((rx2 - 22 - (sb[2] - sb[0]), y1 + 24), s_txt, fill=(250, 224, 146, 255), font=f_score)
+
+        _draw_player_card(92, x_name, "X", score_x, active=(not winner and turn == "X"), pfp_b=x_pfp)
+        _draw_player_card(188, o_name, "O", score_o, active=(not winner and turn == "O"), pfp_b=o_pfp)
+
+        # Status Banner
+        sy1, sy2 = 288, 344
+        if winner == "X":
+            st_txt = f"{(x_name or 'X')[:16]} Wins!"
+            st_col = (255, 108, 134, 255)
+            st_bg = (68, 20, 34, 255)
+        elif winner == "O":
+            st_txt = f"{(o_name or 'O')[:16]} Wins!"
+            st_col = (68, 244, 180, 255)
+            st_bg = (18, 56, 46, 255)
+        elif winner == "draw":
+            st_txt = "It's a Draw!"
+            st_col = (248, 218, 136, 255)
+            st_bg = (52, 38, 24, 255)
+        elif turn == "X":
+            st_txt = f"{(x_name or 'X')[:16]}'s Turn (X)"
+            st_col = (255, 118, 142, 255)
+            st_bg = (48, 20, 32, 255)
+        else:
+            st_txt = f"{(o_name or 'O')[:16]}'s Turn (O)"
+            st_col = (72, 242, 180, 255)
+            st_bg = (18, 46, 40, 255)
+
+        draw.rounded_rectangle((rx1, sy1, rx2, sy2), radius=14, fill=st_bg, outline=st_col, width=1)
+        stb = draw.textbbox((0, 0), st_txt, font=f_status)
+        draw.text((rx1 + ((rx2 - rx1) - (stb[2] - stb[0])) // 2, sy1 + 15), st_txt, fill=st_col, font=f_status)
+
+        # Mini Leaderboard Box
+        ly1, ly2 = 362, 534
+        draw.rounded_rectangle((rx1, ly1, rx2, ly2), radius=16, fill=(26, 17, 32, 240), outline=(82, 54, 74, 150), width=1)
+        draw.text((rx1 + 16, ly1 + 14), "TOP PLAYERS", fill=(218, 180, 98, 235), font=f_lb_hdr)
+        draw.line((rx1 + 16, ly1 + 38, rx2 - 16, ly1 + 38), fill=(72, 48, 66, 160), width=1)
+
+        lb_rows = (leaderboard or [])[:3]
+        if not lb_rows:
+            draw.text((rx1 + 16, ly1 + 58), "Win matches to claim #1!", fill=(158, 145, 158, 220), font=f_lb)
+        else:
+            medals = ("#1", "#2", "#3")
+            for i, (lname, lwins) in enumerate(lb_rows):
+                ry = ly1 + 50 + i * 38
+                m_col = (250, 214, 118, 255) if i == 0 else (210, 210, 220, 255) if i == 1 else (205, 148, 108, 255)
+                draw.text((rx1 + 16, ry), medals[i], fill=m_col, font=f_lb_hdr)
+                draw.text((rx1 + 52, ry - 1), (lname or "Player")[:16], fill=(238, 232, 238, 255), font=f_lb)
+                w_str = f"{lwins}W"
+                wb = draw.textbbox((0, 0), w_str, font=f_lb_hdr)
+                draw.text((rx2 - 18 - (wb[2] - wb[0]), ry), w_str, fill=(218, 180, 98, 240), font=f_lb_hdr)
+
+        # Clean footer
+        foot = "Ego Networks  •  @OLIVIAxHOME"
+        fb = draw.textbbox((0, 0), foot, font=f_foot)
+        draw.text((rx1 + ((rx2 - rx1) - (fb[2] - fb[0])) // 2, 552), foot, fill=(148, 134, 148, 210), font=f_foot)
+
+        out = io.BytesIO()
+        bg.convert("RGB").save(out, format="JPEG", quality=90, optimize=True)
+        return out.getvalue()
+    except Exception as exc:
+        logger.warning("TTT board render failed: %s", exc)
+        return None
+
+
+async def render_ttt_board(
+    bot: Any,
+    board: list[str],
+    x_id: int,
+    x_name: str,
+    o_id: int,
+    o_name: str,
+    score_x: int = 0,
+    score_o: int = 0,
+    turn: str = "X",
+    winner: str = "",
+    win_line: tuple[int, int, int] | None = None,
+    mode_label: str = "HARD AI",
+    leaderboard: list[tuple[str, int]] | None = None,
+) -> bytes | None:
+    x_pfp, o_pfp = await asyncio.gather(
+        _fetch_user_pfp_bytes(bot, x_id, use_cache=True) if x_id > 0 else asyncio.sleep(0, result=None),
+        _fetch_user_pfp_bytes(bot, o_id, use_cache=True) if o_id > 0 else asyncio.sleep(0, result=None),
+    )
+    return await asyncio.to_thread(
+        render_ttt_board_bytes,
+        board,
+        x_name,
+        o_name,
+        score_x,
+        score_o,
+        turn,
+        winner,
+        win_line,
+        mode_label,
+        x_pfp,
+        o_pfp,
+        leaderboard,
+    )
