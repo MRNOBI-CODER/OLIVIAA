@@ -251,6 +251,67 @@ class OliviaHandlers:
             return user_id in raj_ids
         return self._is_owner(user_id)
 
+    async def _generate_natural_tod(self, mode: str, user_name: str, user_id: int) -> str:
+        """Generate a fresh, unscripted Truth or Dare in Olivia's natural Hinglish bestie voice."""
+        if not hasattr(self, "_recent_tod"):
+            self._recent_tod: dict[int, list[str]] = {}
+        recent = self._recent_tod.setdefault(user_id, [])
+
+        who = user_name or "dost"
+        rel_hint = ""
+        if self._is_aliza(user_id):
+            who = "Aliza"
+            rel_hint = "You are talking to Aliza (your close bestie & Raj's wife). Keep it fun, cheeky, respectful bestie energy."
+        elif self._is_raj(user_id):
+            who = "Raj"
+            rel_hint = "You are talking to Raj (your close equal friend & Aliza's husband). Keep it playful, slightly savage bestie banter."
+
+        truth_vibes = [
+            "a funny embarrassing moment or secret habit",
+            "a brutally honest confession about friends or group chat drama",
+            "a cheeky crush/love/relationship honesty question (clean & fun)",
+            "a wild late-night overthinking or phone-history secret",
+            "a savage 'who in this chat / real life' question",
+            "an unfiltered truth about ego, jealousy, or a lie they told recently",
+        ]
+        dare_vibes = [
+            "a hilarious Telegram chat dare (voice note, weird sticker, or funny status/bio for 5 mins)",
+            "a playful roast or overly dramatic compliment dare in chat",
+            "a funny real-life quick dare they can do right now and report back",
+            "a bold honesty dare (texting/tagging someone something funny in chat)",
+            "a goofy roleplay or filmy Bollywood dialogue dare for the next 2 messages",
+        ]
+        vibe = random.choice(truth_vibes if mode == "truth" else dare_vibes)
+        avoid_txt = ""
+        if recent:
+            avoid_txt = "\nDo NOT repeat or closely copy any of these recent prompts:\n- " + "\n- ".join(recent[-6:])
+
+        sys_prompt = (
+            "You are Olivia, a witty, natural, slightly mischievous Indian college-girl bestie (20s, LLB student). "
+            "Write ONE fresh, unscripted, totally natural "
+            f"{'TRUTH question' if mode == 'truth' else 'DARE challenge'} for {who} in casual everyday Hinglish "
+            "(Roman Hindi + light English, exact natural texting style like a real bestie — NEVER scripted, NEVER robotic, "
+            "NEVER formal English, NO 'Truth:'/'Dare:' prefix, NO numbering). "
+            f"Angle/vibe for this turn: {vibe}. {rel_hint} "
+            "Keep it 1–2 short punchy lines with 1–2 natural emojis max. Make it fun, spicy-playful, safe, and actually engaging!"
+            f"{avoid_txt}"
+        )
+        try:
+            resp = await self.ai.generate(
+                system_prompt=sys_prompt,
+                history=[],
+                user_message=f"Give {who} a fresh natural {mode} right now in your own style!",
+            )
+            txt = (resp.text or "").strip().strip('"').strip("'")
+            if txt and len(txt) >= 8:
+                recent.append(txt[:120])
+                if len(recent) > 8:
+                    del recent[:-8]
+                return txt
+        except Exception as exc:
+            logger.warning("Natural ToD AI generation failed, using fallback: %s", exc)
+        return random.choice(TRUTH_PROMPTS if mode == "truth" else DARE_PROMPTS)
+
     async def _is_admin(self, user_id: int) -> bool:
         if user_id in self.settings.admin_id_set:
             return True
@@ -1543,10 +1604,20 @@ class OliviaHandlers:
             await _safe_edit(query, f"📜 Transaction History\n\n{body}", reply_markup=bank_kb(uid))
         elif act == "wanted_info":
             await _safe_edit(query, await self._wanted_panel_text(), reply_markup=game_center_kb(uid))
-        elif act == "tod_truth":
-            await _safe_edit(query, f"🔥 𝐓ʀᴜᴛʜ for {query.from_user.first_name}:\n\n{random.choice(TRUTH_PROMPTS)}", reply_markup=tod_kb(uid))
-        elif act == "tod_dare":
-            await _safe_edit(query, f"⚡ 𝐃ᴀʀᴇ for {query.from_user.first_name}:\n\n{random.choice(DARE_PROMPTS)}", reply_markup=tod_kb(uid))
+        elif act in ("tod_truth", "tod_dare"):
+            mode = "truth" if act == "tod_truth" else "dare"
+            header = f"🔥 𝐓ʀᴜᴛʜ for {query.from_user.first_name}:" if mode == "truth" else f"⚡ 𝐃ᴀʀᴇ for {query.from_user.first_name}:"
+            prompt_txt = await self._generate_natural_tod(mode, query.from_user.first_name or "dost", uid)
+            await _safe_edit(query, f"{header}\n\n{prompt_txt}", reply_markup=tod_kb(uid))
+            try:
+                if query.message:
+                    await self.mongo.append_message(
+                        query.message.chat_id,
+                        "assistant",
+                        f"[Truth or Dare — {mode.upper()} for {query.from_user.first_name}]: {prompt_txt}",
+                    )
+            except Exception:
+                pass
         elif act == "shop":
             cat = arg or "protection"
             items = await self.game.list_catalog(cat)
