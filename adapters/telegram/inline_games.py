@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import os
 import random
 import uuid
 from dataclasses import dataclass, field
@@ -158,9 +159,9 @@ class InlineGameHandlers:
             f"• <b>Result:</b> <b>{coin}</b>"
         )
 
-        # 5. OLIVIA ARENA WebApp Room Cards (Ludo, UNO, Carrom, Snakes, Mines)
-        base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
+        # 5. OLIVIA ARENA Mini App Room Cards (Zero-leak Telegram Direct Mini App links)
         bot_uname = (getattr(self.settings, "telegram_bot_username", "") or "Iam_oliviabot").lstrip("@")
+        app_name = (os.getenv("ARCADE_MINIAPP_NAME") or "arena").strip().strip("/") or "arena"
         arena_games = [
             ("uno", "🃏", "UNO Royale", "uno cards royale fan deck multiplayer", "Glossy curved fan cards, +2/+4 stacking & live UNO! room"),
             ("ludo", "🎲", "Ludo Imperial", "ludo dice board race multiplayer", "Obsidian jewel board, animated pawns, kill sparks & 2–4P room"),
@@ -175,7 +176,7 @@ class InlineGameHandlers:
         arena_items = []
         for gkey, gemo, gtitle, gtags, gdesc in arena_games:
             rcode = f"OLV-{uuid.uuid4().hex[:4].upper()}"
-            play_url = f"{base_url}/?game={gkey}&room={rcode}"
+            direct_miniapp_url = f"https://t.me/{bot_uname}/{app_name}?startapp={gkey}_{rcode}"
             join_link = f"https://t.me/{bot_uname}?start=room_{rcode}_{gkey}"
             card_text = (
                 f"{gemo} <b>{stylize_ego(f'OLIVIA ARENA — {gtitle.upper()}')}</b>\n"
@@ -184,11 +185,11 @@ class InlineGameHandlers:
                 f"• <b>Room Code:</b> <code>{rcode}</code>\n"
                 "• <b>Squad:</b> Friends + Olivia, KAI, DUKEY &amp; AZAI\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "<i>Tap below to launch this exact room right in Telegram!</i>"
+                "<i>Tap below to open full-screen natively inside Telegram!</i>"
             )
             card_kb = InlineKeyboardMarkup([
-                [_btn(f"{gemo} 𝐏ʟᴀʏ {gtitle}", url=play_url, style="primary")],
-                [_btn("🚀 𝐎ᴘᴇɴ ɪɴ 𝐎ʟɪᴠɪᴀ 𝐃𝐌 (𝐖ᴀʟʟᴇᴛ 𝐒ʏɴᴄ)", url=join_link, style="success")],
+                [_btn(f"{gemo} Open {gtitle}", url=direct_miniapp_url, style="primary")],
+                [_btn("💰 Open in DM (Wallet Sync)", url=join_link, style="success")],
             ])
             arena_items.append((
                 f"arcade web arena {gtags}",
