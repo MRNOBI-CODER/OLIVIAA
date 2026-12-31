@@ -330,6 +330,12 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.handle_message))
     app.add_error_handler(_global_error_handler)
 
+    # Ensure a MainThread event loop exists (Python 3.14+/3.15 compatibility for PTB)
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
     if settings.bot_mode == "webhook":
         if not settings.webhook_url:
             raise ValueError("WEBHOOK_URL is required when BOT_MODE=webhook")
