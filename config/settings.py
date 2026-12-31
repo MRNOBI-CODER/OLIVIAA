@@ -85,7 +85,7 @@ class Settings:
 
     gemini_api_key: str = ""
     gemini_api_keys: str = ""
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = "gemini-helium"
 
     groq_api_key: str = ""
     groq_api_keys: str = ""
