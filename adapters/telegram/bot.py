@@ -45,16 +45,53 @@ async def _lease_heartbeat(mongo: MongoManager, worker_id: str, ttl: int) -> Non
             raise SystemExit(1)
 
 
+_TRANSIENT_ERR_TYPES = {
+    "ReadError",
+    "ConnectError",
+    "RemoteProtocolError",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "NetworkError",
+    "TimedOut",
+    "RetryAfter",
+}
+
+_BENIGN_ERR_TOKENS = (
+    "query is too old",
+    "message is not modified",
+    "message to be replied not found",
+    "message to edit not found",
+    "message can't be deleted",
+    "timed out",
+    "httpx.readerror",
+    "httpx.connecterror",
+    "remoteprotocolerror",
+    "connection reset by peer",
+    "bot was blocked by the user",
+    "bot was kicked",
+    "user is deactivated",
+    "not enough rights to send",
+    "have no rights to send a message",
+    "chat not found",
+)
+
+
 async def _global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    err_str = str(context.error or "")
-    # Ignore harmless Telegram callback expiry / duplicate edit noise
-    if any(k in err_str for k in ("Query is too old", "Message is not modified", "Timed out")):
-        logger.debug("Ignored harmless Telegram error: %s", err_str)
+    exc = context.error if context else None
+    if not exc:
         return
-    logger.exception("Unhandled error while processing update %s: %s", type(update).__name__, context.error)
-    tg_log = context.application.bot_data.get('tg_logger') if context and context.application else None
-    if tg_log and context.error:
-        await tg_log.log_error(context.bot, type(update).__name__, context.error)
+    err_type = type(exc).__name__
+    err_low = str(exc).lower()
+    # Ignore transient Telegram polling/network blips & harmless deleted-message noise
+    if err_type in _TRANSIENT_ERR_TYPES or any(k in err_low for k in _BENIGN_ERR_TOKENS):
+        logger.debug("Ignored transient/benign Telegram error (%s): %s", err_type, exc)
+        return
+    logger.exception("Unhandled error while processing update %s: %s", type(update).__name__, exc)
+    tg_log = context.application.bot_data.get("tg_logger") if context and context.application else None
+    if tg_log:
+        await tg_log.log_error(context.bot, type(update).__name__, exc)
 
 
 def main() -> None:
