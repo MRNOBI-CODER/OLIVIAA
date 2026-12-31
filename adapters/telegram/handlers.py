@@ -771,13 +771,16 @@ class OliviaHandlers:
         if context.args and str(context.args[0]).startswith("room_"):
             parts = str(context.args[0]).split("_")
             rcode = parts[1] if len(parts) >= 2 else "OLV-SOLO"
-            gkey = parts[2].lower() if len(parts) >= 3 and parts[2].lower() in {"ludo", "uno", "carrom", "snakes", "mines", "crash", "g2048", "fasttap"} else "uno"
+            gkey = parts[2].lower() if len(parts) >= 3 and parts[2].lower() in {"ludo", "uno", "carrom", "snakes", "mines", "crash", "g2048", "fasttap", "chess"} else "uno"
             base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
             room_url = f"{base_url}/?game={gkey}&room={rcode}"
+            bot_uname = (self.bot_username or getattr(self.settings, "telegram_bot_username", "") or "Iam_oliviabot").lstrip("@")
+            app_name = (os.getenv("ARCADE_MINIAPP_NAME") or "arena").strip().strip("/") or "arena"
+            direct_url = f"https://t.me/{bot_uname}/{app_name}?startapp={gkey}_{rcode}"
             from adapters.telegram.ui.keyboards import _btn
             from telegram import WebAppInfo as _WAI
             is_priv = bool(update.effective_chat and update.effective_chat.type == "private")
-            btn = _btn(f"🚀 Join {gkey.upper()} Room ({rcode})", web_app=_WAI(url=room_url), style="success") if is_priv else _btn(f"🚀 Join {gkey.upper()} Room ({rcode})", url=room_url, style="success")
+            btn = _btn(f"🚀 Join {gkey.upper()} Room ({rcode})", web_app=_WAI(url=room_url), style="success") if is_priv else _btn(f"🚀 Join {gkey.upper()} Room ({rcode})", url=direct_url, style="success")
             await update.message.reply_text(
                 f"🌌 <b>OLIVIA ARENA — ROOM INVITE</b>\n━━━━━━━━━━━━━━━━━━\n• <b>Game:</b> {gkey.upper()}\n• <b>Room Code:</b> <code>{rcode}</code>\n\n<i>Tap below to jump straight into the room &amp; sync your wallet rewards!</i>",
                 parse_mode="HTML",
