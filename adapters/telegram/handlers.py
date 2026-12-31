@@ -10,7 +10,7 @@ import random
 import time
 from datetime import datetime, timedelta, timezone
 
-from telegram import ChatMemberUpdated, ChatPermissions, InputMediaPhoto, ReactionTypeEmoji, Update
+from telegram import InlineKeyboardMarkup, ChatMemberUpdated, ChatPermissions, InputMediaPhoto, ReactionTypeEmoji, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
