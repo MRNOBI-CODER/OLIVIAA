@@ -754,3 +754,426 @@ async def render_ttt_board(
         o_pfp,
         leaderboard,
     )
+
+
+# ===================== LUXURY ARCADE GAME BANNER RENDERER =====================
+
+_GAME_BANNER_CACHE: dict[str, bytes] = {}
+
+_GAME_BANNER_META: dict[str, dict[str, Any]] = {
+    "uno": {
+        "title": "UNO ROYALE",
+        "ribbon": "Play with Friends!",
+        "bg1": (10, 12, 34),
+        "bg2": (36, 12, 62),
+        "accent": (255, 196, 46),
+        "accent2": (255, 56, 100),
+    },
+    "ludo": {
+        "title": "LUDO IMPERIAL",
+        "ribbon": "2-4P Royal Board!",
+        "bg1": (10, 22, 38),
+        "bg2": (18, 48, 56),
+        "accent": (64, 232, 148),
+        "accent2": (255, 204, 51),
+    },
+    "chess": {
+        "title": "CHESS ARENA",
+        "ribbon": "Grandmaster PvP & AI",
+        "bg1": (14, 14, 22),
+        "bg2": (44, 34, 18),
+        "accent": (246, 201, 96),
+        "accent2": (186, 134, 48),
+    },
+    "carrom": {
+        "title": "CARROM PRO",
+        "ribbon": "Strike & Pocket Queen!",
+        "bg1": (28, 15, 10),
+        "bg2": (58, 30, 16),
+        "accent": (255, 184, 77),
+        "accent2": (235, 64, 82),
+    },
+    "mines": {
+        "title": "MINES VIP",
+        "ribbon": "Dodge Bombs • Win 18x!",
+        "bg1": (8, 20, 26),
+        "bg2": (14, 46, 48),
+        "accent": (46, 240, 168),
+        "accent2": (255, 72, 98),
+    },
+    "crash": {
+        "title": "CRASH ROCKET",
+        "ribbon": "Cash Out Before Boom!",
+        "bg1": (18, 10, 30),
+        "bg2": (56, 14, 42),
+        "accent": (255, 92, 118),
+        "accent2": (255, 198, 64),
+    },
+    "snakes": {
+        "title": "SNAKES & LADDERS",
+        "ribbon": "Neon 10x10 Race!",
+        "bg1": (8, 24, 22),
+        "bg2": (20, 54, 36),
+        "accent": (94, 242, 128),
+        "accent2": (255, 210, 70),
+    },
+    "g2048": {
+        "title": "2048 NEON",
+        "ribbon": "Merge Tiles to 2048!",
+        "bg1": (16, 12, 34),
+        "bg2": (48, 22, 68),
+        "accent": (255, 178, 56),
+        "accent2": (168, 98, 255),
+    },
+    "fasttap": {
+        "title": "FAST TAP DUEL",
+        "ribbon": "10s Reflex Battle!",
+        "bg1": (26, 10, 22),
+        "bg2": (64, 16, 36),
+        "accent": (255, 86, 112),
+        "accent2": (255, 214, 68),
+    },
+    "arena": {
+        "title": "OLIVIA ARENA",
+        "ribbon": "9 Mini App Games • Zero Lag",
+        "bg1": (12, 12, 32),
+        "bg2": (44, 16, 62),
+        "accent": (255, 196, 70),
+        "accent2": (118, 136, 255),
+    },
+}
+
+
+def _load_banner_font(size: int, bold: bool = True):
+    from PIL import ImageFont
+
+    candidates = (
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/system/fonts/Roboto-Bold.ttf",
+        )
+        if bold
+        else (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        )
+    )
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _draw_rotated_card(
+    canvas,
+    cx: int,
+    cy: int,
+    w: int,
+    h: int,
+    angle: float,
+    fill_rgb: tuple[int, int, int],
+    label: str,
+    is_wild: bool = False,
+) -> None:
+    from PIL import Image, ImageDraw
+
+    pad = 40
+    card = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(card)
+    x0, y0, x1, y1 = pad, pad, pad + w, pad + h
+    # Drop shadow
+    d.rounded_rectangle((x0 + 6, y0 + 10, x1 + 6, y1 + 10), radius=24, fill=(0, 0, 0, 145))
+    # Outer crisp white border
+    d.rounded_rectangle((x0, y0, x1, y1), radius=24, fill=(250, 250, 255, 255))
+    # Inner colored body
+    d.rounded_rectangle((x0 + 10, y0 + 10, x1 - 10, y1 - 10), radius=18, fill=(*fill_rgb, 255))
+    # Tilted glossy inner oval
+    oval_rgb = tuple(min(255, int(c * 0.78 + 56)) for c in fill_rgb)
+    d.ellipse((x0 + 18, y0 + 28, x1 - 18, y1 - 28), fill=(*oval_rgb, 255), outline=(255, 255, 255, 230), width=5)
+
+    if is_wild:
+        # 4-color glowing wild quadrants behind +4
+        mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+        d.rounded_rectangle((mx - 48, my - 56, mx - 2, my - 2), radius=12, fill=(235, 52, 68, 255))
+        d.rounded_rectangle((mx + 2, my - 56, mx + 48, my - 2), radius=12, fill=(42, 134, 248, 255))
+        d.rounded_rectangle((mx - 48, my + 2, mx - 2, my + 56), radius=12, fill=(250, 196, 36, 255))
+        d.rounded_rectangle((mx + 2, my + 2, mx + 48, my + 56), radius=12, fill=(44, 196, 98, 255))
+        d.ellipse((mx - 44, my - 44, mx + 44, my + 44), fill=(18, 18, 28, 225), outline=(255, 255, 255, 235), width=4)
+
+    f_big = _load_banner_font(56 if len(label) <= 2 else 44, bold=True)
+    f_sm = _load_banner_font(24, bold=True)
+    bbox = d.textbbox((0, 0), label, font=f_big)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    tx = (x0 + x1 - tw) // 2 - bbox[0]
+    ty = (y0 + y1 - th) // 2 - bbox[1]
+    d.text((tx + 3, ty + 4), label, fill=(0, 0, 0, 175), font=f_big)
+    d.text((tx, ty), label, fill=(255, 255, 255, 255), font=f_big)
+    d.text((x0 + 18, y0 + 14), label, fill=(255, 255, 255, 230), font=f_sm)
+
+    rot = card.rotate(angle, resample=Image.BICUBIC, expand=True)
+    canvas.alpha_composite(rot, (cx - rot.width // 2, cy - rot.height // 2))
+
+
+def render_game_banner(game_key: str) -> bytes | None:
+    """Render a crisp, glowing 640x360 luxury arcade banner PNG (cached in RAM, <1ms after first hit)."""
+    key = (game_key or "arena").lower().strip()
+    if key not in _GAME_BANNER_META:
+        key = "arena"
+    if key in _GAME_BANNER_CACHE:
+        return _GAME_BANNER_CACHE[key]
+
+    try:
+        import math
+        from PIL import Image, ImageDraw, ImageFilter
+
+        meta = _GAME_BANNER_META[key]
+        W, H = 1280, 720  # 2x supersampled for razor-sharp LANCZOS output at 640x360
+        img = Image.new("RGBA", (W, H), (*meta["bg1"], 255))
+        draw = ImageDraw.Draw(img)
+
+        # 1. Vertical gradient background
+        r1, g1, b1 = meta["bg1"]
+        r2, g2, b2 = meta["bg2"]
+        for y in range(0, H, 2):
+            t = y / H
+            col = (int(r1 + (r2 - r1) * t), int(g1 + (g2 - g1) * t), int(b1 + (b2 - b1) * t), 255)
+            draw.rectangle((0, y, W, y + 2), fill=col)
+
+        # 2. Subtle neon cyber grid
+        grid_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(grid_layer)
+        ac1 = meta["accent"]
+        ac2 = meta["accent2"]
+        for gx in range(0, W, 64):
+            gd.line((gx, 0, gx, H), fill=(*ac1, 20), width=1)
+        for gy in range(0, H, 64):
+            gd.line((0, gy, W, gy), fill=(*ac1, 20), width=1)
+        img.alpha_composite(grid_layer)
+
+        # 3. Radial neon center aura
+        glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        gl = ImageDraw.Draw(glow)
+        gl.ellipse((220, 110, W - 220, H - 70), fill=(*ac2, 78))
+        gl.ellipse((360, 170, W - 360, H - 140), fill=(*ac1, 70))
+        glow = glow.filter(ImageFilter.GaussianBlur(75))
+        img.alpha_composite(glow)
+
+        # 4. Sparkle bokeh dots
+        sp = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(sp)
+        pts = [
+            (130, 170, 6), (210, 490, 8), (1090, 190, 7), (1140, 470, 6),
+            (310, 140, 4), (960, 145, 5), (175, 320, 5), (1060, 340, 5),
+            (290, 570, 6), (990, 560, 6), (430, 120, 4), (850, 125, 4),
+        ]
+        for px, py, pr in pts:
+            sd.ellipse((px - pr, py - pr, px + pr, py + pr), fill=(255, 255, 255, 190))
+            sd.line((px - pr * 3, py, px + pr * 3, py), fill=(*ac1, 160), width=2)
+            sd.line((px, py - pr * 3, px, py + pr * 3), fill=(*ac1, 160), width=2)
+        img.alpha_composite(sp)
+
+        # 5. Game-specific centerpiece artwork
+        art = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ad = ImageDraw.Draw(art)
+        cx, cy = W // 2, 405
+
+        if key == "uno":
+            _draw_rotated_card(art, cx - 220, cy + 28, 150, 224, 24, (32, 118, 242), "9")
+            _draw_rotated_card(art, cx - 115, cy + 8, 156, 232, 12, (232, 44, 62), "7")
+            _draw_rotated_card(art, cx + 220, cy + 28, 150, 224, -24, (242, 188, 28), "⇄")
+            _draw_rotated_card(art, cx + 115, cy + 8, 156, 232, -12, (36, 188, 92), "4")
+            _draw_rotated_card(art, cx, cy - 10, 174, 256, 0, (18, 20, 32), "+4", is_wild=True)
+        elif key == "ludo":
+            # 4-color glowing royal Ludo board + 3D die
+            bx0, by0, bs = cx - 150, cy - 142, 300
+            ad.rounded_rectangle((bx0 - 10, by0 - 10, bx0 + bs + 10, by0 + bs + 10), radius=34, fill=(255, 255, 255, 235))
+            ad.rounded_rectangle((bx0, by0, bx0 + bs, by0 + bs), radius=26, fill=(20, 24, 40, 255))
+            qsz = 112
+            quads = [
+                (bx0 + 12, by0 + 12, (235, 52, 72)),
+                (bx0 + bs - qsz - 12, by0 + 12, (40, 198, 102)),
+                (bx0 + 12, by0 + bs - qsz - 12, (42, 134, 248)),
+                (bx0 + bs - qsz - 12, by0 + bs - qsz - 12, (248, 194, 34)),
+            ]
+            for qx, qy, qcol in quads:
+                ad.rounded_rectangle((qx, qy, qx + qsz, qy + qsz), radius=18, fill=(*qcol, 255))
+                ad.rounded_rectangle((qx + 18, qy + 18, qx + qsz - 18, qy + qsz - 18), radius=12, fill=(255, 255, 255, 230))
+                for dx in (34, 68):
+                    for dy in (34, 68):
+                        ad.ellipse((qx + dx - 9, qy + dy - 9, qx + dx + 9, qy + dy + 9), fill=(*qcol, 255))
+            # Center gold home crown
+            ad.polygon([(cx, cy - 34), (cx + 34, cy), (cx, cy + 34), (cx - 34, cy)], fill=(255, 212, 72, 255))
+            # Big glossy 6-pip die on right
+            dx0, dy0, ds = cx + 120, cy - 40, 120
+            ad.rounded_rectangle((dx0 + 6, dy0 + 10, dx0 + ds + 6, dy0 + ds + 10), radius=24, fill=(0, 0, 0, 150))
+            ad.rounded_rectangle((dx0, dy0, dx0 + ds, dy0 + ds), radius=24, fill=(252, 252, 255, 255), outline=(255, 206, 66, 255), width=5)
+            for px in (dx0 + 34, dx0 + ds - 34):
+                for py in (dy0 + 28, dy0 + ds // 2, dy0 + ds - 28):
+                    ad.ellipse((px - 11, py - 11, px + 11, py + 11), fill=(225, 42, 68, 255))
+        elif key == "chess":
+            # Obsidian & gold 4x4 showcase board + golden King/Queen crowns
+            bx0, by0, cs = cx - 200, cy - 125, 100
+            ad.rounded_rectangle((bx0 - 12, by0 - 12, bx0 + 400 + 12, by0 + 250 + 12), radius=26, fill=(246, 201, 96, 235))
+            for r in range(3):
+                for c in range(4):
+                    col = (242, 212, 138, 255) if (r + c) % 2 == 0 else (26, 28, 42, 255)
+                    ad.rectangle((bx0 + c * 100, by0 + r * 83, bx0 + (c + 1) * 100, by0 + (r + 1) * 83), fill=col)
+            # Stylized golden crown center
+            ad.polygon([
+                (cx - 110, cy + 50), (cx - 130, cy - 55), (cx - 55, cy - 5),
+                (cx, cy - 95), (cx + 55, cy - 5), (cx + 130, cy - 55), (cx + 110, cy + 50)
+            ], fill=(255, 214, 86, 255), outline=(44, 28, 8, 255), width=6)
+            ad.rounded_rectangle((cx - 115, cy + 44, cx + 115, cy + 78), radius=14, fill=(242, 182, 46, 255), outline=(44, 28, 8, 255), width=5)
+        elif key == "carrom":
+            # Teak & brass Carrom board + red Queen & striker
+            bs = 300
+            bx0, by0 = cx - bs // 2, cy - bs // 2
+            ad.rounded_rectangle((bx0 - 16, by0 - 16, bx0 + bs + 16, by0 + bs + 16), radius=34, fill=(116, 62, 28, 255), outline=(255, 198, 88, 255), width=6)
+            ad.rounded_rectangle((bx0, by0, bx0 + bs, by0 + bs), radius=20, fill=(244, 224, 184, 255))
+            for px in (bx0 + 22, bx0 + bs - 22):
+                for py in (by0 + 22, by0 + bs - 22):
+                    ad.ellipse((px - 18, py - 18, px + 18, py + 18), fill=(26, 18, 14, 255))
+            ad.ellipse((cx - 64, cy - 64, cx + 64, cy + 64), outline=(196, 48, 62, 220), width=5)
+            # Red Queen center coin + white/black coins
+            ad.ellipse((cx - 24, cy - 24, cx + 24, cy + 24), fill=(232, 38, 68, 255), outline=(255, 220, 120, 255), width=4)
+            for ang in range(0, 360, 60):
+                rad = math.radians(ang)
+                kx, ky = int(cx + math.cos(rad) * 46), int(cy + math.sin(rad) * 46)
+                ccol = (32, 34, 44, 255) if (ang // 60) % 2 == 0 else (248, 244, 232, 255)
+                ad.ellipse((kx - 18, ky - 18, kx + 18, ky + 18), fill=ccol, outline=(180, 150, 96, 255), width=3)
+            ad.ellipse((cx - 26, cy + 92, cx + 26, cy + 144), fill=(255, 212, 76, 255), outline=(40, 24, 10, 255), width=4)
+        elif key == "mines":
+            # 4x3 obsidian vault tiles with glowing emerald gems & crimson mine
+            tw, th, gap = 104, 86, 16
+            gx0 = cx - (4 * tw + 3 * gap) // 2
+            gy0 = cy - (3 * th + 2 * gap) // 2
+            gems = {(0, 1), (1, 0), (1, 2), (2, 1), (2, 3), (0, 3)}
+            bomb = (1, 3)
+            for r in range(3):
+                for c in range(4):
+                    x = gx0 + c * (tw + gap)
+                    y = gy0 + r * (th + gap)
+                    if (r, c) in gems:
+                        ad.rounded_rectangle((x, y, x + tw, y + th), radius=18, fill=(18, 68, 56, 255), outline=(56, 246, 174, 255), width=4)
+                        mx, my = x + tw // 2, y + th // 2
+                        ad.polygon([(mx, my - 26), (mx + 26, my), (mx, my + 26), (mx - 26, my)], fill=(64, 252, 184, 255), outline=(220, 255, 242, 255), width=3)
+                    elif (r, c) == bomb:
+                        ad.rounded_rectangle((x, y, x + tw, y + th), radius=18, fill=(78, 18, 32, 255), outline=(255, 72, 98, 255), width=4)
+                        mx, my = x + tw // 2, y + th // 2
+                        ad.ellipse((mx - 22, my - 22, mx + 22, my + 22), fill=(255, 68, 92, 255))
+                    else:
+                        ad.rounded_rectangle((x, y, x + tw, y + th), radius=18, fill=(24, 34, 48, 235), outline=(66, 98, 128, 180), width=3)
+        elif key == "crash":
+            # Glowing exponential curve + multiplier badge
+            pts_curve = [(cx - 260 + i * 26, cy + 120 - int((i ** 2) * 0.68)) for i in range(21)]
+            ad.line(pts_curve, fill=(255, 92, 118, 255), width=14, joint="curve")
+            ad.line(pts_curve, fill=(255, 214, 96, 255), width=5, joint="curve")
+            ex, ey = pts_curve[-1]
+            ad.ellipse((ex - 26, ey - 26, ex + 26, ey + 26), fill=(255, 214, 88, 255), outline=(255, 255, 255, 255), width=5)
+            f_mult = _load_banner_font(96, bold=True)
+            mtxt = "12.48x"
+            mb = ad.textbbox((0, 0), mtxt, font=f_mult)
+            ad.text((cx - (mb[2] - mb[0]) // 2 - 40, cy - 85), mtxt, fill=(255, 255, 255, 255), font=f_mult)
+        elif key == "snakes":
+            # Glowing neon 5x3 board + golden ladder + green serpent wave
+            bx0, by0, cw, ch = cx - 225, cy - 120, 90, 80
+            for r in range(3):
+                for c in range(5):
+                    col = (24, 58, 42, 240) if (r + c) % 2 == 0 else (16, 36, 34, 240)
+                    ad.rounded_rectangle((bx0 + c * cw + 4, by0 + r * ch + 4, bx0 + (c + 1) * cw - 4, by0 + (r + 1) * ch - 4), radius=12, fill=col, outline=(72, 218, 132, 130), width=2)
+            # Golden ladder
+            ad.line((cx - 140, cy + 100, cx - 50, cy - 105), fill=(255, 212, 74, 255), width=10)
+            ad.line((cx - 88, cy + 100, cx + 2, cy - 105), fill=(255, 212, 74, 255), width=10)
+            for k in range(1, 6):
+                t = k / 6
+                ad.line((int(cx - 140 + 90 * t), int(cy + 100 - 205 * t), int(cx - 88 + 90 * t), int(cy + 100 - 205 * t)), fill=(255, 232, 138, 255), width=7)
+            # Neon serpent curve
+            spts = [(cx + 45, cy - 95), (cx + 150, cy - 45), (cx + 75, cy + 15), (cx + 175, cy + 95)]
+            ad.line(spts, fill=(64, 246, 132, 255), width=20, joint="curve")
+            ad.ellipse((cx + 25, cy - 115, cx + 65, cy - 75), fill=(92, 255, 148, 255))
+        elif key == "g2048":
+            tiles = [
+                ("2048", (246, 182, 38)), ("1024", (236, 118, 48)), ("512", (232, 68, 96)),
+                ("256", (158, 76, 242)), ("128", (56, 136, 246)), ("64", (38, 194, 152)),
+            ]
+            tw, th, gap = 148, 112, 18
+            gx0 = cx - (3 * tw + 2 * gap) // 2
+            gy0 = cy - (2 * th + gap) // 2
+            f_t = _load_banner_font(44, bold=True)
+            for idx, (lbl, col) in enumerate(tiles):
+                r, c = divmod(idx, 3)
+                x, y = gx0 + c * (tw + gap), gy0 + r * (th + gap)
+                ad.rounded_rectangle((x, y, x + tw, y + th), radius=20, fill=(*col, 255), outline=(255, 255, 255, 190), width=4)
+                tb = ad.textbbox((0, 0), lbl, font=f_t)
+                ad.text((x + (tw - (tb[2] - tb[0])) // 2 - tb[0], y + (th - (tb[3] - tb[1])) // 2 - tb[1]), lbl, fill=(255, 255, 255, 255), font=f_t)
+        elif key == "fasttap":
+            # Concentric neon pulse rings + lightning bolt
+            for rad, col in ((145, (255, 72, 108, 110)), (108, (255, 136, 76, 160)), (72, (255, 212, 72, 235))):
+                ad.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=col, width=10)
+            ad.polygon([(cx + 12, cy - 110), (cx - 58, cy + 8), (cx - 4, cy + 8), (cx - 24, cy + 110), (cx + 62, cy - 12), (cx + 6, cy - 12)], fill=(255, 224, 88, 255), outline=(255, 255, 255, 255), width=4)
+        else:
+            # Arena 9-Game Hub centerpiece: fanned mini cards + glowing crown
+            _draw_rotated_card(art, cx - 180, cy + 18, 140, 206, 20, (232, 44, 62), "UNO")
+            _draw_rotated_card(art, cx + 180, cy + 18, 140, 206, -20, (36, 188, 92), "6")
+            _draw_rotated_card(art, cx, cy - 6, 164, 240, 0, (24, 26, 46), "9+", is_wild=True)
+
+        img.alpha_composite(art)
+
+        # 6. Top-left "GAME" frosted pill badge (Nova-style) + top-right "OLIVIA ARENA" tag
+        bd = ImageDraw.Draw(img)
+        f_badge = _load_banner_font(30, bold=True)
+        bd.rounded_rectangle((36, 32, 178, 86), radius=16, fill=(14, 16, 30, 195), outline=(255, 255, 255, 95), width=2)
+        bd.text((58, 42), "GAME", fill=(255, 255, 255, 245), font=f_badge)
+
+        f_tag = _load_banner_font(24, bold=True)
+        tag_txt = "OLIVIA ARENA"
+        tb = bd.textbbox((0, 0), tag_txt, font=f_tag)
+        tw_tag = tb[2] - tb[0]
+        bd.rounded_rectangle((W - tw_tag - 76, 34, W - 36, 84), radius=16, fill=(14, 16, 30, 180), outline=(*ac1, 170), width=2)
+        bd.text((W - tw_tag - 56, 45), tag_txt, fill=(*ac1, 255), font=f_tag)
+
+        # 7. Bold 3D Glowing Title at Top-Center
+        title_txt = meta["title"]
+        f_title = _load_banner_font(90 if len(title_txt) <= 13 else 74, bold=True)
+        ttb = bd.textbbox((0, 0), title_txt, font=f_title)
+        ttw = ttb[2] - ttb[0]
+        ttx = (W - ttw) // 2 - ttb[0]
+        tty = 104
+        # Glow behind title
+        tglow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        tgd = ImageDraw.Draw(tglow)
+        tgd.text((ttx, tty), title_txt, fill=(*ac1, 220), font=f_title)
+        tglow = tglow.filter(ImageFilter.GaussianBlur(14))
+        img.alpha_composite(tglow)
+        bd = ImageDraw.Draw(img)
+        # 3D dark extrusion + bright gold/white face
+        bd.text((ttx + 4, tty + 6), title_txt, fill=(0, 0, 0, 220), font=f_title)
+        bd.text((ttx, tty), title_txt, fill=(255, 246, 214, 255), font=f_title)
+
+        # 8. Bottom glowing ribbon pill ("Play with Friends!")
+        rib_txt = meta["ribbon"]
+        f_rib = _load_banner_font(38, bold=True)
+        rb = bd.textbbox((0, 0), rib_txt, font=f_rib)
+        rtw, rth = rb[2] - rb[0], rb[3] - rb[1]
+        rx0, ry0 = (W - rtw) // 2 - 48, H - 116
+        rx1, ry1 = (W + rtw) // 2 + 48, H - 40
+        bd.rounded_rectangle((rx0 + 4, ry0 + 6, rx1 + 4, ry1 + 6), radius=38, fill=(0, 0, 0, 165))
+        bd.rounded_rectangle((rx0, ry0, rx1, ry1), radius=38, fill=(18, 22, 48, 235), outline=(*ac1, 240), width=4)
+        bd.text(((W - rtw) // 2 - rb[0], ry0 + (ry1 - ry0 - rth) // 2 - rb[1] - 2), rib_txt, fill=(255, 255, 255, 255), font=f_rib)
+
+        # Subtle outer frame
+        bd.rounded_rectangle((6, 6, W - 6, H - 6), radius=24, outline=(*ac1, 110), width=4)
+
+        out_img = img.convert("RGB").resize((640, 360), Image.LANCZOS)
+        buf = io.BytesIO()
+        out_img.save(buf, format="PNG", optimize=True)
+        raw = buf.getvalue()
+        _GAME_BANNER_CACHE[key] = raw
+        return raw
+    except Exception as exc:
+        logger.debug("render_game_banner(%s) failed: %s", key, exc)
+        return None
