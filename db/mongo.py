@@ -30,7 +30,14 @@ def ensure_utc(dt: datetime | None) -> datetime | None:
 
 class MongoManager:
     def __init__(self, uri: str, db_name: str) -> None:
-        self.client = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=8000, tz_aware=True)
+        client_kwargs: dict = {"serverSelectionTimeoutMS": 10000, "tz_aware": True}
+        if uri.strip().startswith("mongodb+srv://") or "tls=true" in uri.lower():
+            try:
+                import certifi
+                client_kwargs["tlsCAFile"] = certifi.where()
+            except ImportError:
+                pass
+        self.client = AsyncIOMotorClient(uri, **client_kwargs)
         self.db: AsyncIOMotorDatabase = self.client[db_name]
 
     async def init_indexes(self) -> None:

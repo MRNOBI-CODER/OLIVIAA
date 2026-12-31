@@ -158,7 +158,50 @@ class InlineGameHandlers:
             f"• <b>Result:</b> <b>{coin}</b>"
         )
 
-        all_items = [
+        # 5. OLIVIA ARENA WebApp Room Cards (Ludo, UNO, Carrom, Snakes, Mines)
+        base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
+        bot_uname = (getattr(self.settings, "telegram_bot_username", "") or "Iam_oliviabot").lstrip("@")
+        arena_games = [
+            ("uno", "🃏", "UNO Royale", "uno cards royale fan deck multiplayer", "Glossy curved fan cards, +2/+4 stacking & live UNO! room"),
+            ("ludo", "🎲", "Ludo Imperial", "ludo dice board race multiplayer", "Obsidian jewel board, animated pawns, kill sparks & 2–4P room"),
+            ("carrom", "🎯", "Carrom Pro", "carrom board striker physics 1v1", "Teak & brass board, predictive aim ray & Red Queen bonus"),
+            ("snakes", "🐍", "Snakes & Ladders", "snakes ladders quick board", "Neon 10×10 board with glowing serpents & golden ladders"),
+            ("mines", "💎", "Mines VIP", "mines gem bomb multiplier vip", "5×5 obsidian gem grid — dodge bombs & cash out up to 18x"),
+            ("crash", "🚀", "Crash Rocket", "crash rocket multiplier curve", "Watch the neon rocket climb & cash out before it explodes"),
+            ("chess", "♟️", "Chess Arena", "chess grandmaster kai minimax 1v1", "Sculpted SVG Staunton pieces, full rules & Alpha-Beta KAI AI"),
+            ("g2048", "⚡", "2048 Neon", "2048 neon puzzle tiles", "Obsidian-glass 4×4 tile merger with milestone coin drops"),
+            ("fasttap", "🔥", "Fast Tap Duel", "fast tap speed duel reflex", "10-second reflex battle vs KAI & EGO Squad (+$120 reward)"),
+        ]
+        arena_items = []
+        for gkey, gemo, gtitle, gtags, gdesc in arena_games:
+            rcode = f"OLV-{uuid.uuid4().hex[:4].upper()}"
+            play_url = f"{base_url}/?game={gkey}&room={rcode}"
+            join_link = f"https://t.me/{bot_uname}?start=room_{rcode}_{gkey}"
+            card_text = (
+                f"{gemo} <b>{stylize_ego(f'OLIVIA ARENA — {gtitle.upper()}')}</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Room Host:</b> {mention_html(u.id, u.first_name or 'Player')}\n"
+                f"• <b>Room Code:</b> <code>{rcode}</code>\n"
+                "• <b>Squad:</b> Friends + Olivia, KAI, DUKEY &amp; AZAI\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "<i>Tap below to launch this exact room right in Telegram!</i>"
+            )
+            card_kb = InlineKeyboardMarkup([
+                [_btn(f"{gemo} 𝐏ʟᴀʏ {gtitle}", url=play_url, style="primary")],
+                [_btn("🚀 𝐎ᴘᴇɴ ɪɴ 𝐎ʟɪᴠɪᴀ 𝐃𝐌 (𝐖ᴀʟʟᴇᴛ 𝐒ʏɴᴄ)", url=join_link, style="success")],
+            ])
+            arena_items.append((
+                f"arcade web arena {gtags}",
+                InlineQueryResultArticle(
+                    id=f"arena_{gkey}_{uuid.uuid4().hex[:6]}",
+                    title=f"{gemo} Play {gtitle} — Room {rcode}",
+                    description=gdesc,
+                    input_message_content=InputTextMessageContent(card_text, parse_mode=ParseMode.HTML),
+                    reply_markup=card_kb,
+                ),
+            ))
+
+        all_items = arena_items + [
             (
                 "ttt 1v1 tic tac toe duel friend",
                 InlineQueryResultArticle(

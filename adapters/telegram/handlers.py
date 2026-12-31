@@ -707,6 +707,22 @@ class OliviaHandlers:
         await self._ensure_user(user)
         if is_new and self.tg_logger:
             asyncio.create_task(self.tg_logger.log_new_user(context.bot, user.id, user.first_name or "", user.username or ""))
+        if context.args and str(context.args[0]).startswith("room_"):
+            parts = str(context.args[0]).split("_")
+            rcode = parts[1] if len(parts) >= 2 else "OLV-SOLO"
+            gkey = parts[2].lower() if len(parts) >= 3 and parts[2].lower() in {"ludo", "uno", "carrom", "snakes", "mines", "crash", "g2048", "fasttap"} else "uno"
+            base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
+            room_url = f"{base_url}/?game={gkey}&room={rcode}"
+            from adapters.telegram.ui.keyboards import _btn
+            from telegram import WebAppInfo as _WAI
+            is_priv = bool(update.effective_chat and update.effective_chat.type == "private")
+            btn = _btn(f"🚀 Join {gkey.upper()} Room ({rcode})", web_app=_WAI(url=room_url), style="success") if is_priv else _btn(f"🚀 Join {gkey.upper()} Room ({rcode})", url=room_url, style="success")
+            await update.message.reply_text(
+                f"🌌 <b>OLIVIA ARENA — ROOM INVITE</b>\n━━━━━━━━━━━━━━━━━━\n• <b>Game:</b> {gkey.upper()}\n• <b>Room Code:</b> <code>{rcode}</code>\n\n<i>Tap below to jump straight into the room &amp; sync your wallet rewards!</i>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[btn]]),
+            )
+            return
         kb = main_menu_kb(user.id, bot_username=self.bot_username)
         await self._send_with_slot_media(
             update.message,

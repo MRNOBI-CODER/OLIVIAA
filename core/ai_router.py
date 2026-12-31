@@ -58,8 +58,9 @@ def _is_robotic_refusal(text: str) -> bool:
     low = (text or "").strip().lower().replace("’", "'").replace("‘", "'")
     return any(m in low for m in REFUSAL_MARKERS)
 
-GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
-GROQ_FALLBACK_MODELS = ("llama-3.3-70b-versatile", "openai/gpt-oss-120b")
+GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+GEMINI_FALLBACK_MODEL = "gemini-2.5-flash-lite"
+GROQ_FALLBACK_MODELS = ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
 GROQ_FALLBACK_MODEL = "llama-3.3-70b-versatile"
 
 
@@ -156,7 +157,7 @@ class AIRouter:
         gemini_api_key: str = "",
         gemini_model: str = "gemini-2.5-flash",
         groq_api_key: str = "",
-        groq_model: str = "openai/gpt-oss-120b",
+        groq_model: str = "llama-3.3-70b-versatile",
         timeout_seconds: float = 30.0,
         gemini_api_keys: list[str] | None = None,
         groq_api_keys: list[str] | None = None,
@@ -172,7 +173,7 @@ class AIRouter:
             self.groq_keys.insert(0, groq_api_key.strip())
 
         self.gemini_model = gemini_model.strip() or "gemini-2.5-flash"
-        self.groq_model = groq_model.strip() or "openai/gpt-oss-120b"
+        self.groq_model = groq_model.strip() or "llama-3.3-70b-versatile"
         self.openrouter_api_key = openrouter_api_key.strip()
         self.openrouter_model = openrouter_model.strip() or "meta-llama/llama-3.3-70b-instruct:free"
         self.timeout_seconds = timeout_seconds
@@ -218,9 +219,13 @@ class AIRouter:
         has_media = bool(payload_b64 and payload_mime)
         gemini_attempts: list[tuple[str, str, str]] = []
         for idx, key in self._ordered_keys(self.gemini_keys, self._g_idx):
-            gemini_attempts.append((f"gemini_k{idx}", self.gemini_model, key))
-            if self.gemini_model != GEMINI_FALLBACK_MODEL:
-                gemini_attempts.append((f"gemini_fb_k{idx}", GEMINI_FALLBACK_MODEL, key))
+            seen_g: set[str] = set()
+            for fb_i, m in enumerate((self.gemini_model, *GEMINI_FALLBACK_MODELS)):
+                if not m or m in seen_g:
+                    continue
+                seen_g.add(m)
+                tag = f"gemini_k{idx}" if fb_i == 0 else f"gemini_fb{fb_i}_k{idx}"
+                gemini_attempts.append((tag, m, key))
 
         groq_attempts: list[tuple[str, str, str]] = []
         for idx, key in self._ordered_keys(self.groq_keys, self._q_idx):
@@ -238,7 +243,9 @@ class AIRouter:
         attempts.extend(gemini_attempts)
         attempts.extend(groq_attempts)
 
-        # Gemini + Groq dual-engine only (OpenRouter removed for reliability & speed)
+        if self.openrouter_api_key and not has_media:
+            attempts.append(("openrouter", self.openrouter_model, self.openrouter_api_key))
+
         if not attempts:
             raise RuntimeError("No AI API key configured! Set GEMINI_API_KEYS or GROQ_API_KEYS.")
 

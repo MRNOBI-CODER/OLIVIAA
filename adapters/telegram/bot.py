@@ -296,6 +296,7 @@ def main() -> None:
 
     # OLIVIA Arcade signature games
     app.add_handler(CommandHandler("games", arcade.cmd_games))
+    app.add_handler(CommandHandler("arcade", arcade.cmd_arcade))
     app.add_handler(CommandHandler("undercover", arcade.cmd_undercover))
     app.add_handler(CommandHandler("battle", arcade.cmd_battle))
     app.add_handler(CommandHandler("kbc", arcade.cmd_kbc))
@@ -304,6 +305,15 @@ def main() -> None:
     app.add_handler(CommandHandler("ws", arcade.cmd_wordseek))
     app.add_handler(CommandHandler("redlight", arcade.cmd_redlight))
     app.add_handler(CommandHandler("ludo", arcade.cmd_ludo))
+    app.add_handler(CommandHandler("chatludo", arcade.cmd_chatludo))
+    app.add_handler(CommandHandler("uno", arcade.cmd_uno))
+    app.add_handler(CommandHandler("chess", arcade.cmd_chess))
+    app.add_handler(CommandHandler("carrom", arcade.cmd_carrom))
+    app.add_handler(CommandHandler("mines", arcade.cmd_mines))
+    app.add_handler(CommandHandler("crash", arcade.cmd_crash))
+    app.add_handler(CommandHandler("snakes", arcade.cmd_snakes))
+    app.add_handler(CommandHandler("2048", arcade.cmd_2048))
+    app.add_handler(CommandHandler("tap", arcade.cmd_tap))
     app.add_handler(CommandHandler("ttt", arcade.cmd_ttt))
     app.add_handler(CommandHandler("tictactoe", arcade.cmd_ttt))
     # Callbacks, group welcome & full multimodal handlers
@@ -312,6 +322,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(arcade.handle_callback, pattern=r"^arc:"))
     app.add_handler(CallbackQueryHandler(handlers.handle_callback))
     app.add_handler(ChatMemberHandler(handlers.handle_bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, arcade.handle_web_app_data))
     app.add_handler(MessageHandler(filters.PHOTO, handlers.handle_photo))
     app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION, handlers.handle_video))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handlers.handle_voice))

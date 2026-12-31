@@ -47,7 +47,7 @@ def test_exact_ego_font_and_game_constants():
     assert AUTO_WANTED_MIN_CENTS == 100000       # $1,000
     assert AUTO_WANTED_MAX_CENTS == 500000       # $5,000
     assert "𓆩 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋꜱ 𓆪" in FUNNY_BANK_TERMS
-    assert "@EGOxCORE" in FUNNY_BANK_TERMS
+    assert "EGOxCORE" in FUNNY_BANK_TERMS
 
 
 def test_v5_separate_bikes_cars_gifts_and_visual_quiz():

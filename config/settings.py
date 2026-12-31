@@ -74,6 +74,7 @@ class Settings:
     webhook_port: int = 8080
     port: int = 8080
     welcome_media_url: str = ""
+    arcade_webapp_url: str = "https://mrnobi-coder.github.io/OLIVIAA/"
 
     owner_ids: str = ""
     admin_ids: str = ""
@@ -88,7 +89,7 @@ class Settings:
 
     groq_api_key: str = ""
     groq_api_keys: str = ""
-    groq_model: str = "openai/gpt-oss-120b"
+    groq_model: str = "llama-3.3-70b-versatile"
 
     openrouter_api_key: str = ""
     openrouter_model: str = "openrouter/free"
@@ -98,7 +99,7 @@ class Settings:
     elevenlabs_voice_id: str = ""
     voice_name: str = "en-IN-NeerjaNeural"
 
-    ai_timeout_seconds: float = 15.0
+    ai_timeout_seconds: float = 25.0
     enable_web_search: bool = True
 
     worker_id: str = "olivia-main-1"

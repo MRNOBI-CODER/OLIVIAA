@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import io
 import logging
 import random
@@ -140,9 +141,90 @@ class ArcadeHandlers:
                 _btn("🚦 𝐑ᴇᴅ-𝐋ɪɢʜᴛ ($100)", callback_data="arc:launch:redlight", style="danger"),
             ],
             [
+                _btn(
+                    "🌌 🌌 Olivia Web Arena (9 Games)",
+                    web_app=WebAppInfo(url=(getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/")),
+                    style="primary",
+                ) if is_private else _btn(
+                    "🌌 🌌 Olivia Web Arena (9 Games)",
+                    url=(getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/"),
+                    style="primary",
+                ),
+            ],
+            [
                 _btn("💰 𝐄ᴄᴏɴᴏᴍʏ (/game)", callback_data="arc:econ"),
             ],
         ])
+
+
+    async def cmd_arcade(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Launch OLIVIA Web Arena (5-Game Obsidian Arcade: Ludo, UNO, Carrom, Snakes, Mines)."""
+        if not update.message:
+            return
+        base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
+        is_private = bool(update.effective_chat and update.effective_chat.type == "private")
+        rcode = f"OLV-{random.randint(1000, 9999)}"
+        text = (
+            f"🌌 <b>{stylize_ego('OLIVIA WEB ARENA — 9 LUXURY GAMES')}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "🎲 <b>Ludo Imperial</b> — 2–4P Obsidian Board\n"
+            "🃏 <b>UNO Royale</b> — Curved Fan Cards &amp; +2/+4 Stack\n"
+            "🎯 <b>Carrom Pro</b> — Teak Physics &amp; Red Queen\n"
+            "🐍 <b>Snakes &amp; Ladders</b> — Neon 10×10 Race\n"
+            "💎 <b>Mines VIP</b> — 5×5 Multiplier Cashout\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🔑 <b>Room Code:</b> <code>{rcode}</code>\n"
+            "<i>Open in DM to auto-sync your winnings straight to your Olivia Wallet!</i>"
+        )
+        def _open_btn(label: str, game_key: str, style: str = "primary"):
+            target = f"{base_url}/?game={game_key}&room={rcode}"
+            if is_private:
+                return _btn(label, web_app=WebAppInfo(url=target), style=style)
+            return _btn(label, url=target, style=style)
+
+        kb = InlineKeyboardMarkup([
+            [_open_btn("🚀 𝐋ᴀᴜɴᴄʜ 𝐅ᴜʟʟ 𝐀ʀᴇɴᴀ", "ludo", "primary")],
+            [_open_btn("🃏 𝐔𝐍𝐎 𝐑ᴏʏᴀʟᴇ", "uno", "primary"), _open_btn("🎲 𝐋ᴜᴅᴏ", "ludo", "success")],
+            [_open_btn("🎯 𝐂ᴀʀʀᴏᴍ", "carrom", "success"), _open_btn("💎 𝐌ɪɴᴇs 𝐕𝐈𝐏", "mines", "danger")],
+        ])
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    async def handle_web_app_data(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Receive Telegram.WebApp.sendData() from OLIVIA Web Arena and credit real $ wallet."""
+        msg = update.message
+        if not msg or not msg.web_app_data or not update.effective_user:
+            return
+        u = update.effective_user
+        try:
+            payload = json.loads(msg.web_app_data.data or "{}")
+        except Exception:
+            return
+        if payload.get("type") != "arcade_sync":
+            return
+        won_dollars = int(payload.get("won") or 0)
+        won_dollars = max(0, min(won_dollars, 5000))  # Safe anti-abuse cap per sync
+        room = html.escape(str(payload.get("room") or "OLV-SOLO")[:12])
+        if won_dollars <= 0:
+            await msg.reply_text(
+                f"🌌 <b>{stylize_ego('OLIVIA ARENA SYNC')}</b>\n"
+                f"• Room: <code>{room}</code>\n"
+                "• No new winnings to claim yet — win a match or cash out in Mines VIP first!",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        cents = won_dollars * 100
+        await self._credit(u.id, u.first_name or "Player", cents)
+        acc = await self.game.get_or_create_account(u.id, u.first_name or "Player")
+        bal = fmt_cents(int(acc.get("wallet_cents", 0)))
+        await msg.reply_text(
+            f"🏆 <b>{stylize_ego('OLIVIA ARENA — WALLET SYNCED!')}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>Player:</b> {mention_html(u.id, u.first_name or 'Player')}\n"
+            f"• <b>Room:</b> <code>{room}</code>\n"
+            f"• <b>Credited:</b> <b>+${won_dollars:,}</b>\n"
+            f"• <b>New Balance:</b> <b>{bal}</b>",
+            parse_mode=ParseMode.HTML,
+        )
 
     async def cmd_games(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
@@ -684,8 +766,57 @@ class ArcadeHandlers:
         except Exception as e:
             logger.debug("UNO timer error: %s", e)
 
+    async def _launch_web_game(
+        self,
+        update: Update,
+        game_key: str,
+        title: str,
+        emoji: str,
+        tagline: str,
+        btn_style: str = "primary",
+    ) -> None:
+        if not update.message:
+            return
+        base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
+        is_private = bool(update.effective_chat and update.effective_chat.type == "private")
+        rcode = f"OLV-{random.randint(1000, 9999)}"
+        target = f"{base_url}/?game={game_key}&room={rcode}"
+        text = (
+            f"{emoji} <b>{title}</b>\n"
+            f"{tagline}\n"
+            f"🔑 Room: <code>{rcode}</code>"
+        )
+        if is_private:
+            kb = InlineKeyboardMarkup([[_btn(f"▶ Play {title}", web_app=WebAppInfo(url=target), style=btn_style)]])
+        else:
+            kb = InlineKeyboardMarkup([
+                [_btn(f"▶ Play {title}", url=target, style=btn_style)],
+            ])
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
     async def cmd_uno(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        return
+        await self._launch_web_game(update, "uno", "UNO Royale", "🃏", "Play UNO with friends & EGO Squad AI — curved fan cards, +2/+4 stacking & live emotes.", "primary")
+
+    async def cmd_chess(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._launch_web_game(update, "chess", "Chess Grandmaster", "♟️", "Obsidian & gold board with legal-move hints, Undo, 2P Pass & Play, and Hard Minimax KAI AI.", "primary")
+
+    async def cmd_carrom(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._launch_web_game(update, "carrom", "Carrom Pro", "🎯", "Teak & brass board, official Red Queen cover rule, striker fouls & sniper AZAI AI.", "success")
+
+    async def cmd_mines(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._launch_web_game(update, "mines", "Mines VIP", "💎", "5×5 obsidian vault — uncover emerald gems, dodge bombs & cash out up to 18x.", "danger")
+
+    async def cmd_crash(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._launch_web_game(update, "crash", "Crash Rocket", "🚀", "Live telemetry rocket multiplier — lock your cashout before mid-air detonation.", "danger")
+
+    async def cmd_snakes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._launch_web_game(update, "snakes", "Snakes & Ladders", "🐍", "Neon 10×10 obsidian race with glowing ladders, serpents & EGO Squad bots.", "success")
+
+    async def cmd_2048(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._launch_web_game(update, "g2048", "2048 Neon", "⚡", "Obsidian-glass 4×4 tile merger with touch-swipe controls & coin milestones.", "primary")
+
+    async def cmd_tap(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._launch_web_game(update, "fasttap", "Fast Tap Duel", "🔥", "10-second pure reflex battle against Easy / Medium / Hard KAI AI.", "danger")
 
     # ===================== 7. OLIVIA LUDO =====================
 
@@ -774,10 +905,13 @@ class ArcadeHandlers:
             logger.debug("Ludo timer error: %s", e)
 
     async def cmd_ludo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._launch_web_game(update, "ludo", "Ludo Imperial", "🎲", "Jewel-toned obsidian board, animated pawns, star safe zones & 2–4P EGO Squad AI.", "success")
+
+    async def cmd_chatludo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.effective_user or not update.effective_chat:
             return
         if update.effective_chat.type == "private":
-            await update.message.reply_text("🎲 Ludo is a multiplayer group game — add me to a group and run /ludo!")
+            await update.message.reply_text("🎲 Chat Ludo is a multiplayer group game — add me to a group and run /chatludo!")
             return
         u = update.effective_user
         ok, msg, g = self.ludo.create(update.effective_chat.id, u.id, u.first_name or "Player")
