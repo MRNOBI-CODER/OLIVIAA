@@ -62,10 +62,9 @@ GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite")
 GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 GROQ_FALLBACK_MODELS = (
     "llama-3.3-70b-versatile",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
     "llama-3.1-8b-instant",
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "qwen/qwen3-32b",
 )
 GROQ_FALLBACK_MODEL = "llama-3.1-8b-instant"
 
@@ -332,7 +331,9 @@ class AIRouter:
                     provider="banter_shield",
                     latency_ms=5,
                 )
-        raise RuntimeError(f"All AI providers failed: {last_error}")
+        summary_parts = [f"{k}={v[:110]}" for k, v in list(self.last_errors.items())[:4]]
+        summary = " | ".join(summary_parts) if summary_parts else str(last_error)
+        raise RuntimeError(f"All AI providers failed: {summary}")
 
     async def test_providers(self) -> dict[str, str]:
         """Run a live diagnostic ping on configured providers for /testai & /owner panel."""
@@ -452,6 +453,9 @@ class AIRouter:
         timeout = max(self.timeout_seconds, 45.0) if (media_base64 and media_mime.startswith("video/")) else self.timeout_seconds
         client = self._get_client()
         resp = await client.post(url, json=payload, timeout=timeout)
+        if resp.status_code == 400 and "thinkingConfig" in gen_config:
+            gen_config.pop("thinkingConfig", None)
+            resp = await client.post(url, json=payload, timeout=timeout)
         if resp.status_code >= 400:
             detail = resp.text[:250].replace("\n", " ")
             raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
