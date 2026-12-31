@@ -58,7 +58,7 @@ def _is_robotic_refusal(text: str) -> bool:
     low = (text or "").strip().lower().replace("’", "'").replace("‘", "'")
     return any(m in low for m in REFUSAL_MARKERS)
 
-GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite")
+GEMINI_FALLBACK_MODELS = ("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
 GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 GROQ_FALLBACK_MODELS = (
     "llama-3.3-70b-versatile",
@@ -160,7 +160,7 @@ class AIRouter:
     def __init__(
         self,
         gemini_api_key: str = "",
-        gemini_model: str = "gemini-3.8-flash",
+        gemini_model: str = "gemini-helium",
         groq_api_key: str = "",
         groq_model: str = "llama-3.3-70b-versatile",
         timeout_seconds: float = 30.0,
@@ -177,7 +177,7 @@ class AIRouter:
         if groq_api_key.strip() and groq_api_key.strip() not in self.groq_keys:
             self.groq_keys.insert(0, groq_api_key.strip())
 
-        self.gemini_model = gemini_model.strip() or "gemini-3.8-flash"
+        self.gemini_model = gemini_model.strip() or "gemini-helium"
         self.groq_model = groq_model.strip() or "llama-3.3-70b-versatile"
         self.openrouter_api_key = openrouter_api_key.strip()
         self.openrouter_model = openrouter_model.strip() or "openrouter/free"
@@ -242,11 +242,15 @@ class AIRouter:
                 tag = f"groq_k{idx}" if fb_i == 0 else f"groq_fb{fb_i}_k{idx}"
                 groq_attempts.append((tag, m, key))
 
-        # Primary: Gemini (gemini-3.5-flash-lite with MINIMAL thinking is ~800ms,
-        # never dumps bio/Devanagari, and handles media + Hinglish naturally);
-        # Groq is instant backup if Gemini fails or rate-limits.
-        attempts.extend(gemini_attempts)
-        attempts.extend(groq_attempts)
+        # Multi-group quota shield:
+        # - Text chat -> Groq FIRST (17,400+ RPD across Llama/Qwen) so Gemini quota stays fresh!
+        # - Media (photos/videos/voice/stickers) -> Gemini FIRST, Groq fallback.
+        if has_media:
+            attempts.extend(gemini_attempts)
+            attempts.extend(groq_attempts)
+        else:
+            attempts.extend(groq_attempts)
+            attempts.extend(gemini_attempts)
 
         if self.openrouter_api_key and not has_media:
             attempts.append(("openrouter", self.openrouter_model, self.openrouter_api_key))
@@ -331,7 +335,9 @@ class AIRouter:
                     provider="banter_shield",
                     latency_ms=5,
                 )
-        summary_parts = [f"{k}={v[:110]}" for k, v in list(self.last_errors.items())[:4]]
+        g_err = next((f"{k}={v[:110]}" for k, v in self.last_errors.items() if k.startswith("gemini")), "")
+        q_err = next((f"{k}={v[:110]}" for k, v in self.last_errors.items() if k.startswith("groq")), "")
+        summary_parts = [x for x in (q_err, g_err) if x]
         summary = " | ".join(summary_parts) if summary_parts else str(last_error)
         raise RuntimeError(f"All AI providers failed: {summary}")
 
@@ -471,8 +477,11 @@ class AIRouter:
         history: list[dict[str, str]],
         user_message: str,
     ) -> str:
-        messages = [{"role": "system", "content": system_prompt}]
-        for item in history[-16:]:
+        is_fast_8b = "8b-instant" in model
+        sys_txt = system_prompt[:3200] if is_fast_8b else system_prompt
+        hist_cap = 8 if is_fast_8b else 16
+        messages = [{"role": "system", "content": sys_txt}]
+        for item in history[-hist_cap:]:
             content = (item.get("content") or "").strip()
             if content:
                 messages.append({"role": item["role"], "content": content})
