@@ -58,10 +58,10 @@ def _is_robotic_refusal(text: str) -> bool:
     low = (text or "").strip().lower().replace("’", "'").replace("‘", "'")
     return any(m in low for m in REFUSAL_MARKERS)
 
-GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
-GEMINI_FALLBACK_MODEL = "gemini-2.5-flash-lite"
-GROQ_FALLBACK_MODELS = ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
-GROQ_FALLBACK_MODEL = "llama-3.3-70b-versatile"
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite",)
+GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+GROQ_FALLBACK_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
 
 
 @dataclass
@@ -155,14 +155,14 @@ class AIRouter:
     def __init__(
         self,
         gemini_api_key: str = "",
-        gemini_model: str = "gemini-2.5-flash",
+        gemini_model: str = "gemini-3.8-flash",
         groq_api_key: str = "",
-        groq_model: str = "llama-3.3-70b-versatile",
+        groq_model: str = "openai/gpt-oss-120b",
         timeout_seconds: float = 30.0,
         gemini_api_keys: list[str] | None = None,
         groq_api_keys: list[str] | None = None,
         openrouter_api_key: str = "",
-        openrouter_model: str = "meta-llama/llama-3.3-70b-instruct:free",
+        openrouter_model: str = "openrouter/free",
     ) -> None:
         self.gemini_keys: list[str] = [k.strip() for k in (gemini_api_keys or []) if k.strip()]
         if gemini_api_key.strip() and gemini_api_key.strip() not in self.gemini_keys:
@@ -172,10 +172,10 @@ class AIRouter:
         if groq_api_key.strip() and groq_api_key.strip() not in self.groq_keys:
             self.groq_keys.insert(0, groq_api_key.strip())
 
-        self.gemini_model = gemini_model.strip() or "gemini-2.5-flash"
-        self.groq_model = groq_model.strip() or "llama-3.3-70b-versatile"
+        self.gemini_model = gemini_model.strip() or "gemini-3.8-flash"
+        self.groq_model = groq_model.strip() or "openai/gpt-oss-120b"
         self.openrouter_api_key = openrouter_api_key.strip()
-        self.openrouter_model = openrouter_model.strip() or "meta-llama/llama-3.3-70b-instruct:free"
+        self.openrouter_model = openrouter_model.strip() or "openrouter/free"
         self.timeout_seconds = timeout_seconds
         self.breaker = ProviderCircuitBreaker()
         self.last_errors: dict[str, str] = {}
@@ -308,6 +308,10 @@ class AIRouter:
                 return AIResponse(text=text, provider=f"{tag}:{model}", latency_ms=latency_ms)
             except Exception as exc:
                 self.breaker.record_failure(tag)
+                err_txt = str(exc)
+                if any(code in err_txt for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404")):
+                    for _ in range(self.breaker.failure_threshold):
+                        self.breaker.record_failure(tag)
                 last_error = exc
                 err_str = str(exc)[:220]
                 self.last_errors[tag] = err_str
@@ -432,7 +436,7 @@ class AIRouter:
         elif "flash-lite" in model:
             gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
         elif "gemini-3" in model:
-            gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
 
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
