@@ -58,10 +58,16 @@ def _is_robotic_refusal(text: str) -> bool:
     low = (text or "").strip().lower().replace("’", "'").replace("‘", "'")
     return any(m in low for m in REFUSAL_MARKERS)
 
-GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite",)
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite")
 GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
-GROQ_FALLBACK_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
-GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
+GROQ_FALLBACK_MODELS = (
+    "llama-3.3-70b-versatile",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.1-8b-instant",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+)
+GROQ_FALLBACK_MODEL = "llama-3.1-8b-instant"
 
 
 @dataclass
@@ -157,7 +163,7 @@ class AIRouter:
         gemini_api_key: str = "",
         gemini_model: str = "gemini-3.8-flash",
         groq_api_key: str = "",
-        groq_model: str = "openai/gpt-oss-120b",
+        groq_model: str = "llama-3.3-70b-versatile",
         timeout_seconds: float = 30.0,
         gemini_api_keys: list[str] | None = None,
         groq_api_keys: list[str] | None = None,
@@ -173,7 +179,7 @@ class AIRouter:
             self.groq_keys.insert(0, groq_api_key.strip())
 
         self.gemini_model = gemini_model.strip() or "gemini-3.8-flash"
-        self.groq_model = groq_model.strip() or "openai/gpt-oss-120b"
+        self.groq_model = groq_model.strip() or "llama-3.3-70b-versatile"
         self.openrouter_api_key = openrouter_api_key.strip()
         self.openrouter_model = openrouter_model.strip() or "openrouter/free"
         self.timeout_seconds = timeout_seconds
