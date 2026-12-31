@@ -27,7 +27,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from adapters.telegram.ui.card_maker import mention_html, render_ttt_board
+from adapters.telegram.ui.card_maker import mention_html, render_game_banner, render_ttt_board
 from adapters.telegram.ui.keyboards import _btn, game_center_kb
 from adapters.telegram.ui.typography import stylize_ego
 from config.settings import Settings
@@ -225,6 +225,13 @@ class ArcadeHandlers:
                 self._arena_button("🚀 Crash", is_private, "crash", rcode, "danger"),
             ],
         ])
+        banner = render_game_banner("arena")
+        if banner:
+            try:
+                await update.message.reply_photo(photo=io.BytesIO(banner), caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                return
+            except Exception:
+                pass
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     async def handle_web_app_data(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -267,11 +274,21 @@ class ArcadeHandlers:
     async def cmd_games(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
-        await update.message.reply_text(
-            self._hub_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=self._hub_kb(is_private=bool(update.effective_chat and update.effective_chat.type == 'private')),
-        )
+        is_priv = bool(update.effective_chat and update.effective_chat.type == "private")
+        kb = self._hub_kb(is_private=is_priv)
+        banner = render_game_banner("arena")
+        if banner:
+            try:
+                await update.message.reply_photo(
+                    photo=io.BytesIO(banner),
+                    caption=self._hub_text(),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                return
+            except Exception:
+                pass
+        await update.message.reply_text(self._hub_text(), parse_mode=ParseMode.HTML, reply_markup=kb)
 
     # ===================== 1. UNDERCOVER IMPOSTOR =====================
 
@@ -817,15 +834,27 @@ class ArcadeHandlers:
             return
         is_private = bool(update.effective_chat and update.effective_chat.type == "private")
         rcode = f"OLV-{random.randint(1000, 9999)}"
-        text = (
+        caption = (
             f"{emoji} <b>{title}</b>\n"
             f"{tagline}\n"
             f"🔑 Room: <code>{rcode}</code>"
         )
         kb = InlineKeyboardMarkup([
-            [self._arena_button(f"▶ Open {title}", is_private, game_key, rcode, btn_style)],
+            [self._arena_button(f"▶ Play {title}", is_private, game_key, rcode, btn_style)],
         ])
-        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        banner = render_game_banner(game_key)
+        if banner:
+            try:
+                await update.message.reply_photo(
+                    photo=io.BytesIO(banner),
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                return
+            except Exception:
+                pass
+        await update.message.reply_text(caption, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     async def cmd_uno(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self._launch_web_game(update, "uno", "UNO Royale", "🃏", "Play UNO with friends & EGO Squad AI — curved fan cards, +2/+4 stacking & live emotes.", "primary")
