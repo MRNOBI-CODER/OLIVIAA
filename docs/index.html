@@ -2695,17 +2695,36 @@ function fallbackCopy(txt) {
   ta.remove();
 }
 
-// Room / Friend Invite System (supports URL ?room=OLV-xxx)
+// Room / Friend Invite System (supports Telegram Direct Mini App startapp & URL ?game=&room=)
 let roomCode = 'OLV-' + Math.floor(100 + Math.random() * 899);
 let roomGame = 'uno';
 try {
   const params = new URLSearchParams(window.location.search);
-  const rc = params.get('room');
-  if (rc && /^[A-Z0-9-]{4,10}$/i.test(rc)) roomCode = rc.toUpperCase();
-  const rgRaw = (params.get('game') || '').toLowerCase();
+  const tgStart = (
+    (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initDataUnsafe && window.Telegram.WebApp.initDataUnsafe.start_param)
+    || params.get('tgWebAppStartParam')
+    || params.get('startapp')
+    || ''
+  ).trim();
+
+  let rgRaw = (params.get('game') || '').toLowerCase();
+  let rc = params.get('room') || '';
+
+  if (tgStart) {
+    const parts = tgStart.split('_').filter(Boolean);
+    if (parts.length >= 1 && !rgRaw) rgRaw = parts[0].toLowerCase();
+    if (parts.length >= 2 && !rc) {
+      let rawCode = parts[1].toUpperCase();
+      if (/^OLV[0-9A-Z]{3,6}$/.test(rawCode)) rawCode = 'OLV-' + rawCode.slice(3);
+      rc = rawCode;
+    }
+  }
+
+  if (rc && /^[A-Z0-9-]{4,12}$/i.test(rc)) roomCode = rc.toUpperCase();
   const aliasMap = { '2048': 'g2048', 'tap': 'fasttap', 'rocket': 'crash', 'snake': 'snakes' };
   const rg = aliasMap[rgRaw] || rgRaw;
   if (rg && ['ludo','uno','carrom','snakes','mines','crash','g2048','fasttap','chess'].includes(rg)) {
+    roomGame = rg;
     setTimeout(() => {
       if (rg === 'uno' || rg === 'ludo') { switchTab(rg); openLobbyAccess(rg); }
       else { switchTab(rg); }
@@ -2733,7 +2752,8 @@ function openRoomModal(gameName) {
   document.getElementById('roomModal').classList.add('open');
 }
 function shareToTelegram() {
-  const botUrl = `https://t.me/Iam_oliviabot?start=room_${roomCode}_${roomGame}`;
+  const cleanCode = String(roomCode || 'OLV100').replace(/[^A-Za-z0-9-]/g, '');
+  const botUrl = `https://t.me/Iam_oliviabot/arena?startapp=${roomGame}_${cleanCode}`;
   const shareText = `🔥 Join my ${roomGame.toUpperCase()} room in OLIVIA ARENA!\nRoom Code: ${roomCode}`;
   const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(botUrl)}&text=${encodeURIComponent(shareText)}`;
   try {
