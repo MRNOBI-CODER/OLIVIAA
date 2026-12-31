@@ -18,6 +18,8 @@ import html
 import json
 import io
 import logging
+import os
+import re
 import random
 
 from telegram import InlineKeyboardMarkup, InputMediaPhoto, Update, WebAppInfo
@@ -110,82 +112,118 @@ class ArcadeHandlers:
         )
         return True, bal - cents
 
+    # ===================== MINI APP ZERO-LEAK DIRECT LINKS =====================
+
+    def _miniapp_direct_url(self, game_key: str = "", room_code: str = "") -> str:
+        """Build a zero-leak Telegram Direct Mini App link (https://t.me/<bot>/<app>?startapp=...).
+
+        Never exposes the underlying web host or GitHub URL in group chats or inline cards.
+        Opens full-screen natively inside Telegram in Groups, DMs, and Inline Mode once
+        `/newapp` (short name `arena`) is linked in @BotFather.
+        """
+        bot_uname = (getattr(self.settings, "telegram_bot_username", "") or "Iam_oliviabot").lstrip("@")
+        app_name = (os.getenv("ARCADE_MINIAPP_NAME") or "arena").strip().strip("/") or "arena"
+        g_clean = re.sub(r"[^a-zA-Z0-9-]", "", str(game_key or "").lower())
+        r_clean = re.sub(r"[^a-zA-Z0-9-]", "", str(room_code or "").upper())
+        if g_clean and r_clean:
+            param = f"{g_clean}_{r_clean}"[:64]
+            return f"https://t.me/{bot_uname}/{app_name}?startapp={param}"
+        if g_clean:
+            return f"https://t.me/{bot_uname}/{app_name}?startapp={g_clean[:64]}"
+        return f"https://t.me/{bot_uname}/{app_name}"
+
+    def _arena_button(
+        self,
+        label: str,
+        is_private: bool,
+        game_key: str = "",
+        room_code: str = "",
+        style: str = "primary",
+    ):
+        """Return a native WebAppInfo button in DM or a zero-leak Direct Mini App link in Groups."""
+        if is_private:
+            base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
+            qs_parts = []
+            if game_key:
+                qs_parts.append(f"game={game_key}")
+            if room_code:
+                qs_parts.append(f"room={room_code}")
+            target = f"{base_url}/?{'&'.join(qs_parts)}" if qs_parts else f"{base_url}/"
+            return _btn(label, web_app=WebAppInfo(url=target), style=style)
+        return _btn(label, url=self._miniapp_direct_url(game_key, room_code), style=style)
+
     # ===================== UNIFIED /GAMES HUB =====================
 
     def _hub_text(self) -> str:
         return (
-            f"🕹️ <b>{stylize_ego('OLIVIA ARCADE HUB')}</b>\n\n"
-            "<b>Original &amp; Classic Group Games — Zero Lag, Real Wallet Rewards:</b>\n\n"
-            "🕵️ <b>/undercover</b> — 3–8P Social Deduction (60s lobby, multi-round)\n"
-            "🎤 <b>/battle [bet]</b> — 1v1 Roast Battle + Olivia Judge (Draw/Cancel refund)\n"
-            "🎲 <b>/ludo</b> — Fast 2–4P Ludo Race (+$300 Winner Reward)\n"
-            "🧠 <b>/kbc</b> — Desi KBC Hotseat ($100 → $10,000 + 3 Lifelines)\n"
-            "🔤 <b>/wordseek</b> <i>(/workseek, /ws)</i> — Free &amp; Paid 2.5x Challenge\n"
-            "🚦 <b>/redlight [bet]</b> — High-Stakes Vault Dash (Up to 10x)\n"
-            "❌ <b>/ttt</b> — Live-Board Tic-Tac-Toe (vs Olivia AI / 1v1 PvP)\n\n"
-            "🏦 <i>Also live:</i> <b>/heist</b> (Team Vault) • <b>/quiz</b> (Anime Quiz) • <b>/game</b> (Economy)"
+            f"🎮 <b>{stylize_ego('OLIVIA GAME CENTER')}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "<i>Pick any Mini App or live chat game below — instant full-screen play, real wallet rewards:</i>\n\n"
+            "🌌 <b>Mini App Arena:</b> <code>/ludo</code> • <code>/uno</code> • <code>/chess</code> • <code>/carrom</code> • <code>/mines</code> • <code>/crash</code> • <code>/snakes</code> • <code>/2048</code> • <code>/tap</code>\n"
+            "💬 <b>Chat Games:</b> <code>/ttt</code> • <code>/undercover</code> • <code>/kbc</code> • <code>/wordseek</code> • <code>/redlight</code> • <code>/battle</code>\n"
+            "🏦 <b>More:</b> <code>/heist</code> • <code>/quiz</code> • <code>/game</code> (Economy)"
         )
 
     def _hub_kb(self, is_private: bool = False) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup([
             [
-                _btn("❌ 𝐓ɪᴄ-𝐓ᴀᴄ-𝐓ᴏᴇ", callback_data="arc:launch:ttt", style="danger"),
-                _btn("🕵️ 𝐔ɴᴅᴇʀᴄᴏᴠᴇʀ", callback_data="arc:launch:undercover", style="primary"),
+                self._arena_button("🃏 UNO", is_private, "uno", style="primary"),
+                self._arena_button("🎲 Ludo", is_private, "ludo", style="success"),
+                self._arena_button("♟️ Chess", is_private, "chess", style="primary"),
             ],
             [
-                _btn("🎲 𝐋ᴜᴅᴏ", callback_data="arc:launch:ludo", style="success"),
-                _btn("🧠 𝐊𝐁𝐂 𝐇ᴏᴛsᴇᴀᴛ", callback_data="arc:launch:kbc", style="primary"),
+                self._arena_button("🎯 Carrom", is_private, "carrom", style="success"),
+                self._arena_button("🐍 Snakes", is_private, "snakes", style="success"),
+                self._arena_button("💎 Mines", is_private, "mines", style="danger"),
             ],
             [
-                _btn("🔤 𝐖ᴏʀᴅ𝐒ᴇᴇᴋ", callback_data="arc:launch:wordseek", style="success"),
-                _btn("🚦 𝐑ᴇᴅ-𝐋ɪɢʜᴛ ($100)", callback_data="arc:launch:redlight", style="danger"),
+                self._arena_button("🚀 Crash", is_private, "crash", style="danger"),
+                self._arena_button("⚡ 2048", is_private, "g2048", style="primary"),
+                self._arena_button("🔥 Tap", is_private, "fasttap", style="danger"),
             ],
             [
-                _btn(
-                    "🌌 🌌 Olivia Web Arena (9 Games)",
-                    web_app=WebAppInfo(url=(getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/")),
-                    style="primary",
-                ) if is_private else _btn(
-                    "🌌 🌌 Olivia Web Arena (9 Games)",
-                    url=(getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/"),
-                    style="primary",
-                ),
+                _btn("❌ TTT", callback_data="arc:launch:ttt", style="danger"),
+                _btn("🕵️ Undercover", callback_data="arc:launch:undercover", style="primary"),
+                _btn("🧠 KBC", callback_data="arc:launch:kbc", style="primary"),
             ],
             [
-                _btn("💰 𝐄ᴄᴏɴᴏᴍʏ (/game)", callback_data="arc:econ"),
+                _btn("🔤 WordSeek", callback_data="arc:launch:wordseek", style="success"),
+                _btn("🚦 Red-Light", callback_data="arc:launch:redlight", style="danger"),
+                _btn("💰 Economy", callback_data="arc:econ"),
+            ],
+            [
+                self._arena_button("🎮 Open Olivia Arena (9 Games)", is_private, style="primary"),
             ],
         ])
 
-
     async def cmd_arcade(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Launch OLIVIA Web Arena (5-Game Obsidian Arcade: Ludo, UNO, Carrom, Snakes, Mines)."""
+        """Launch OLIVIA Web Arena (9-Game Obsidian Mini App — zero URL leak)."""
         if not update.message:
             return
-        base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
         is_private = bool(update.effective_chat and update.effective_chat.type == "private")
         rcode = f"OLV-{random.randint(1000, 9999)}"
         text = (
-            f"🌌 <b>{stylize_ego('OLIVIA WEB ARENA — 9 LUXURY GAMES')}</b>\n"
+            f"🌌 <b>{stylize_ego('OLIVIA ARENA — 9 MINI APP GAMES')}</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "🎲 <b>Ludo Imperial</b> — 2–4P Obsidian Board\n"
-            "🃏 <b>UNO Royale</b> — Curved Fan Cards &amp; +2/+4 Stack\n"
-            "🎯 <b>Carrom Pro</b> — Teak Physics &amp; Red Queen\n"
-            "🐍 <b>Snakes &amp; Ladders</b> — Neon 10×10 Race\n"
-            "💎 <b>Mines VIP</b> — 5×5 Multiplier Cashout\n"
+            "🃏 <b>UNO Royale</b>  •  🎲 <b>Ludo Imperial</b>  •  ♟️ <b>Chess</b>\n"
+            "🎯 <b>Carrom Pro</b>  •  🐍 <b>Snakes</b>  •  💎 <b>Mines VIP</b>\n"
+            "🚀 <b>Crash Rocket</b>  •  ⚡ <b>2048 Neon</b>  •  🔥 <b>Fast Tap</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"🔑 <b>Room Code:</b> <code>{rcode}</code>\n"
-            "<i>Open in DM to auto-sync your winnings straight to your Olivia Wallet!</i>"
+            "<i>Tap any game below to open natively inside Telegram!</i>"
         )
-        def _open_btn(label: str, game_key: str, style: str = "primary"):
-            target = f"{base_url}/?game={game_key}&room={rcode}"
-            if is_private:
-                return _btn(label, web_app=WebAppInfo(url=target), style=style)
-            return _btn(label, url=target, style=style)
-
         kb = InlineKeyboardMarkup([
-            [_open_btn("🚀 𝐋ᴀᴜɴᴄʜ 𝐅ᴜʟʟ 𝐀ʀᴇɴᴀ", "ludo", "primary")],
-            [_open_btn("🃏 𝐔𝐍𝐎 𝐑ᴏʏᴀʟᴇ", "uno", "primary"), _open_btn("🎲 𝐋ᴜᴅᴏ", "ludo", "success")],
-            [_open_btn("🎯 𝐂ᴀʀʀᴏᴍ", "carrom", "success"), _open_btn("💎 𝐌ɪɴᴇs 𝐕𝐈𝐏", "mines", "danger")],
+            [self._arena_button("🚀 Open Full Arena", is_private, "", rcode, "primary")],
+            [
+                self._arena_button("🃏 UNO", is_private, "uno", rcode, "primary"),
+                self._arena_button("🎲 Ludo", is_private, "ludo", rcode, "success"),
+                self._arena_button("♟️ Chess", is_private, "chess", rcode, "primary"),
+            ],
+            [
+                self._arena_button("🎯 Carrom", is_private, "carrom", rcode, "success"),
+                self._arena_button("💎 Mines", is_private, "mines", rcode, "danger"),
+                self._arena_button("🚀 Crash", is_private, "crash", rcode, "danger"),
+            ],
         ])
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
@@ -777,21 +815,16 @@ class ArcadeHandlers:
     ) -> None:
         if not update.message:
             return
-        base_url = (getattr(self.settings, "arcade_webapp_url", "") or "https://mrnobi-coder.github.io/OLIVIAA/").rstrip("/")
         is_private = bool(update.effective_chat and update.effective_chat.type == "private")
         rcode = f"OLV-{random.randint(1000, 9999)}"
-        target = f"{base_url}/?game={game_key}&room={rcode}"
         text = (
             f"{emoji} <b>{title}</b>\n"
             f"{tagline}\n"
             f"🔑 Room: <code>{rcode}</code>"
         )
-        if is_private:
-            kb = InlineKeyboardMarkup([[_btn(f"▶ Play {title}", web_app=WebAppInfo(url=target), style=btn_style)]])
-        else:
-            kb = InlineKeyboardMarkup([
-                [_btn(f"▶ Play {title}", url=target, style=btn_style)],
-            ])
+        kb = InlineKeyboardMarkup([
+            [self._arena_button(f"▶ Open {title}", is_private, game_key, rcode, btn_style)],
+        ])
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     async def cmd_uno(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -818,113 +851,21 @@ class ArcadeHandlers:
     async def cmd_tap(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self._launch_web_game(update, "fasttap", "Fast Tap Duel", "🔥", "10-second pure reflex battle against Easy / Medium / Hard KAI AI.", "danger")
 
-    # ===================== 7. OLIVIA LUDO =====================
-
-    def _ludo_lobby_text(self, g: LudoGame) -> str:
-        plist = "\n".join(
-            f"  {i + 1}. {mention_html(uid, name)}"
-            for i, (uid, name) in enumerate(g.players.items())
-        )
-        return (
-            f"🎲 <b>{stylize_ego('OLIVIA LUDO')} — LOBBY</b>\n\n"
-            f"👥 <b>Players ({len(g.players)}/4):</b>\n{plist}\n\n"
-            f"⏱️ <b>Join Window:</b> 60 seconds (auto-starts at 2+ players)\n"
-            f"💰 <b>Winner Reward:</b> +{fmt_cents(LUDO_WIN_REWARD)} Wallet\n\n"
-            "<i>Tap Join below! Roll 6 or Capture a rival for a Bonus Roll!</i>"
-        )
-
-    def _ludo_lobby_kb(self, g: LudoGame) -> InlineKeyboardMarkup:
-        rows = [[_btn(f"🤝 𝐉ᴏɪɴ 𝐋ᴜᴅᴏ ({len(g.players)}/4)", callback_data="arc:ludo:join", style="success")]]
-        if len(g.players) >= 2:
-            rows.append([_btn("🚀 𝐒ᴛᴀʀᴛ 𝐋ᴜᴅᴏ", callback_data="arc:ludo:start", style="primary")])
-        rows.append([_btn("🛑 𝐂ᴀɴᴄᴇʟ", callback_data="arc:ludo:cancel", style="danger")])
-        return InlineKeyboardMarkup(rows)
-
-    def _ludo_board_text(self, g: LudoGame) -> str:
-        cur_uid = g.current_uid
-        rows = []
-        for uid in g.order:
-            pos = g.positions.get(uid, 0)
-            col = g.colors.get(uid, "🔴")
-            filled = int(round((pos / LUDO_TRACK_LEN) * 10))
-            bar = "▰" * filled + "▱" * (10 - filled)
-            marker = "👉 " if uid == cur_uid else "   "
-            rows.append(f"{marker}{col} {mention_html(uid, g.players[uid])}: <code>[{bar}]</code> <b>{pos}/{LUDO_TRACK_LEN}</b>")
-        return (
-            f"🎲 <b>{stylize_ego('OLIVIA LUDO')} — LIVE RACE</b>\n"
-            f"⭐ Safe Tiles: 7, 14, 21 | 🏠 Finish: {LUDO_TRACK_LEN}\n\n"
-            + "\n".join(rows)
-            + f"\n\n📢 <i>{html.escape(g.last_action)}</i>\n"
-            f"🎯 <b>Turn:</b> {g.colors.get(cur_uid, '🎲')} {mention_html(cur_uid, g.players[cur_uid])}"
-        )
-
-    def _ludo_board_kb(self) -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup([
-            [
-                _btn("🎲 𝐑ᴏʟʟ 𝐃ɪᴄᴇ", callback_data="arc:ludo:roll", style="success"),
-                _btn("🛑 𝐄ɴᴅ 𝐌ᴀᴛᴄʜ", callback_data="arc:ludo:cancel", style="danger"),
-            ]
-        ])
-
-    async def _ludo_lobby_timer(self, chat_id: int, msg_id: int, bot) -> None:
-        try:
-            await asyncio.sleep(LOBBY_TIMEOUT_SECONDS)
-            g = self.ludo.get(chat_id)
-            if not g or g.phase != "lobby" or g.lobby_msg_id != msg_id:
-                return
-            if len(g.players) >= 2:
-                ok, _, started = self.ludo.start(chat_id)
-                if ok and started:
-                    try:
-                        await bot.edit_message_text(
-                            chat_id=chat_id,
-                            message_id=msg_id,
-                            text=self._ludo_board_text(started),
-                            parse_mode=ParseMode.HTML,
-                            reply_markup=self._ludo_board_kb(),
-                        )
-                    except BadRequest:
-                        await bot.send_message(
-                            chat_id=chat_id,
-                            text=self._ludo_board_text(started),
-                            parse_mode=ParseMode.HTML,
-                            reply_markup=self._ludo_board_kb(),
-                        )
-            else:
-                self.ludo.cancel(chat_id)
-                try:
-                    await bot.edit_message_text(
-                        chat_id=chat_id,
-                        message_id=msg_id,
-                        text="⏱️ <b>Ludo Lobby Expired</b> (need at least 2 players in 60s). Use /ludo to start again!",
-                        parse_mode=ParseMode.HTML,
-                    )
-                except BadRequest:
-                    pass
-        except Exception as e:
-            logger.debug("Ludo timer error: %s", e)
+    # ===================== 7. OLIVIA LUDO (WEB MINI APP ONLY) =====================
 
     async def cmd_ludo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await self._launch_web_game(update, "ludo", "Ludo Imperial", "🎲", "Jewel-toned obsidian board, animated pawns, star safe zones & 2–4P EGO Squad AI.", "success")
+        await self._launch_web_game(
+            update,
+            "ludo",
+            "Ludo Imperial",
+            "🎲",
+            "Jewel-toned obsidian board, animated pawns, star safe zones & 2–4P EGO Squad AI.",
+            "success",
+        )
 
     async def cmd_chatludo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message or not update.effective_user or not update.effective_chat:
-            return
-        if update.effective_chat.type == "private":
-            await update.message.reply_text("🎲 Chat Ludo is a multiplayer group game — add me to a group and run /chatludo!")
-            return
-        u = update.effective_user
-        ok, msg, g = self.ludo.create(update.effective_chat.id, u.id, u.first_name or "Player")
-        if not ok or not g:
-            await update.message.reply_text(f"⚠️ {msg}")
-            return
-        sent = await update.message.reply_text(
-            self._ludo_lobby_text(g),
-            parse_mode=ParseMode.HTML,
-            reply_markup=self._ludo_lobby_kb(g),
-        )
-        g.lobby_msg_id = sent.message_id
-        self._spawn(self._ludo_lobby_timer(update.effective_chat.id, sent.message_id, context.bot))
+        """Redirect legacy /chatludo straight to Web Mini App Ludo Imperial."""
+        await self.cmd_ludo(update, context)
 
     # ===================== PASSIVE CHAT INPUT INTERCEPTOR =====================
 
@@ -1271,19 +1212,19 @@ class ArcadeHandlers:
                 self._spawn(self._uno_lobby_timer(chat.id, sent.message_id, context.bot))
                 return
             if target == "ludo":
-                if chat.type == "private":
-                    await q.answer("Add me to a group to play Ludo!", show_alert=True)
-                    return
-                ok, msg, g = self.ludo.create(chat.id, u.id, u.first_name or "Player")
-                if not ok or not g:
-                    await q.answer(msg, show_alert=True)
-                    return
-                await q.answer("Ludo lobby opened! (60s)")
-                sent = await q.message.reply_text(
-                    self._ludo_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ludo_lobby_kb(g)
+                await q.answer("Opening Ludo Imperial Mini App!")
+                is_priv = bool(chat and chat.type == "private")
+                rcode = f"OLV-{random.randint(1000, 9999)}"
+                kb = InlineKeyboardMarkup([
+                    [self._arena_button("▶ Open Ludo Imperial", is_priv, "ludo", rcode, "success")],
+                ])
+                await q.message.reply_text(
+                    f"🎲 <b>Ludo Imperial</b>\n"
+                    f"Jewel-toned obsidian board, animated pawns, star safe zones &amp; 2–4P EGO Squad AI.\n"
+                    f"🔑 Room: <code>{rcode}</code>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
                 )
-                g.lobby_msg_id = sent.message_id
-                self._spawn(self._ludo_lobby_timer(chat.id, sent.message_id, context.bot))
                 return
             if target == "kbc":
                 await q.answer("Welcome to the Hotseat!")
@@ -2015,79 +1956,10 @@ class ArcadeHandlers:
                     pass
                 return
 
-        # --- 7. OLIVIA LUDO Callbacks ---
+        # --- 7. OLIVIA LUDO (Legacy Chat-Lobby Removed -> Web Mini App Only) ---
         if section == "ludo":
-            action = parts[2] if len(parts) > 2 else ""
-            if action == "join":
-                ok, msg, g = self.ludo.join(chat.id, u.id, u.first_name or "Player")
-                await q.answer(msg, show_alert=not ok)
-                if ok and g:
-                    try:
-                        await q.edit_message_text(
-                            self._ludo_lobby_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ludo_lobby_kb(g)
-                        )
-                    except BadRequest:
-                        pass
-                return
-            if action == "start":
-                g = self.ludo.get(chat.id)
-                if not g or u.id not in g.players:
-                    await q.answer("Join the Ludo lobby first!", show_alert=True)
-                    return
-                ok, msg, g = self.ludo.start(chat.id)
-                if not ok or not g:
-                    await q.answer(msg, show_alert=True)
-                    return
-                await q.answer("Ludo Race Started!")
-                try:
-                    await q.edit_message_text(
-                        self._ludo_board_text(g), parse_mode=ParseMode.HTML, reply_markup=self._ludo_board_kb()
-                    )
-                except BadRequest:
-                    pass
-                return
-            if action == "roll":
-                status, dice, msg, g2 = self.ludo.roll(chat.id, u.id)
-                if status == "err":
-                    await q.answer(msg, show_alert=True)
-                    return
-                if status == "won" and g2:
-                    await self._credit(u.id, u.first_name or "Player", LUDO_WIN_REWARD)
-                    await q.answer(f"🎲 {dice} — YOU WON LUDO!")
-                    try:
-                        await q.edit_message_text(
-                            f"🏆 <b>{stylize_ego('OLIVIA LUDO CHAMPION!')}</b>\n\n"
-                            f"🎉 {mention_html(u.id, u.first_name or 'Player')} reached 🏠 HOME first and won <b>+{fmt_cents(LUDO_WIN_REWARD)}</b> Wallet!\n"
-                            f"🎲 <i>{html.escape(msg)}</i>",
-                            parse_mode=ParseMode.HTML,
-                        )
-                    except BadRequest:
-                        pass
-                    return
-                await q.answer(f"🎲 Rolled {dice}!")
-                if g2:
-                    try:
-                        await q.edit_message_text(
-                            self._ludo_board_text(g2), parse_mode=ParseMode.HTML, reply_markup=self._ludo_board_kb()
-                        )
-                    except BadRequest:
-                        pass
-                return
-            if action == "cancel":
-                g = self.ludo.get(chat.id)
-                if not g or u.id not in g.players:
-                    await q.answer("Only players in this match can cancel Ludo!", show_alert=True)
-                    return
-                self.ludo.cancel(chat.id)
-                await q.answer("Ludo match ended.")
-                try:
-                    await q.edit_message_text(
-                        f"🛑 Ludo match ended by {mention_html(u.id, u.first_name or 'Player')}.",
-                        parse_mode=ParseMode.HTML,
-                    )
-                except BadRequest:
-                    pass
-                return
+            await q.answer("🎲 Chat Ludo removed — use /ludo to play Ludo Imperial Mini App!", show_alert=True)
+            return
 
         # --- 8. Live-Board Tic-Tac-Toe Callbacks ---
         if section == "ttt":
