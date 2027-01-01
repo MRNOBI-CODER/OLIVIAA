@@ -101,6 +101,9 @@ def main() -> None:
     tg_logger = BotLogger(settings.log_group_id)
 
     router = AIRouter(
+        cerebras_api_key=settings.cerebras_api_key,
+        cerebras_api_keys=settings.all_cerebras_keys,
+        cerebras_model=settings.cerebras_model,
         gemini_api_key=settings.gemini_api_key,
         gemini_api_keys=settings.all_gemini_keys,
         gemini_model=settings.gemini_model,
