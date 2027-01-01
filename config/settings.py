@@ -83,13 +83,17 @@ class Settings:
     mongo_uri: str = "mongodb://localhost:27017"
     mongo_db_name: str = "olivia"
 
+    cerebras_api_key: str = ""
+    cerebras_api_keys: str = ""
+    cerebras_model: str = "qwen-3.8-27b"
+
     gemini_api_key: str = ""
     gemini_api_keys: str = ""
     gemini_model: str = "gemini-helium"
 
     groq_api_key: str = ""
     groq_api_keys: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "qwen/qwen3.8-27b"
 
     openrouter_api_key: str = ""
     openrouter_model: str = "openrouter/free"
@@ -161,6 +165,13 @@ class Settings:
         keys = _parse_str_list(self.groq_api_keys)
         if self.groq_api_key.strip() and self.groq_api_key.strip() not in keys:
             keys.insert(0, self.groq_api_key.strip())
+        return keys
+
+    @property
+    def all_cerebras_keys(self) -> list[str]:
+        keys = _parse_str_list(self.cerebras_api_keys)
+        if self.cerebras_api_key.strip() and self.cerebras_api_key.strip() not in keys:
+            keys.insert(0, self.cerebras_api_key.strip())
         return keys
 
 
