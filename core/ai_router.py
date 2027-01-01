@@ -360,7 +360,7 @@ class AIRouter:
             except Exception as exc:
                 self.breaker.record_failure(tag)
                 err_txt = str(exc)
-                if any(code in err_txt for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404")):
+                if any(code in err_txt for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 429")):
                     for _ in range(self.breaker.failure_threshold):
                         self.breaker.record_failure(tag)
                 last_error = exc
@@ -489,9 +489,7 @@ class AIRouter:
         gen_config: dict[str, Any] = {"temperature": 0.78, "topP": 0.9, "maxOutputTokens": 1024}
         if "2.5" in model:
             gen_config["thinkingConfig"] = {"thinkingBudget": 0}
-        elif "flash-lite" in model:
-            gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
-        elif "gemini-3" in model:
+        elif any(tok in model for tok in ("gemini-helium", "gemini-4", "gemini-3", "flash-lite")):
             gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
 
         payload = {
