@@ -58,15 +58,17 @@ def _is_robotic_refusal(text: str) -> bool:
     low = (text or "").strip().lower().replace("’", "'").replace("‘", "'")
     return any(m in low for m in REFUSAL_MARKERS)
 
+ROUTER_BUILD_TAG = "v9.0-SHIELD"
+CEREBRAS_FALLBACK_MODELS = ("qwen-3.8-27b", "inkling-2-small")
 GEMINI_FALLBACK_MODELS = ("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
 GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 GROQ_FALLBACK_MODELS = (
+    "qwen/qwen3.8-27b",
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-    "qwen/qwen3-32b",
 )
-GROQ_FALLBACK_MODEL = "llama-3.1-8b-instant"
+GROQ_FALLBACK_MODEL = "qwen/qwen3.8-27b"
+_DEAD_GEMINI_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5")
 
 
 @dataclass
@@ -162,13 +164,20 @@ class AIRouter:
         gemini_api_key: str = "",
         gemini_model: str = "gemini-helium",
         groq_api_key: str = "",
-        groq_model: str = "llama-3.3-70b-versatile",
+        groq_model: str = "qwen/qwen3.8-27b",
         timeout_seconds: float = 30.0,
         gemini_api_keys: list[str] | None = None,
         groq_api_keys: list[str] | None = None,
         openrouter_api_key: str = "",
         openrouter_model: str = "openrouter/free",
+        cerebras_api_key: str = "",
+        cerebras_api_keys: list[str] | None = None,
+        cerebras_model: str = "qwen-3.8-27b",
     ) -> None:
+        self.cerebras_keys: list[str] = [k.strip() for k in (cerebras_api_keys or []) if k.strip()]
+        if cerebras_api_key.strip() and cerebras_api_key.strip() not in self.cerebras_keys:
+            self.cerebras_keys.insert(0, cerebras_api_key.strip())
+
         self.gemini_keys: list[str] = [k.strip() for k in (gemini_api_keys or []) if k.strip()]
         if gemini_api_key.strip() and gemini_api_key.strip() not in self.gemini_keys:
             self.gemini_keys.insert(0, gemini_api_key.strip())
@@ -177,14 +186,24 @@ class AIRouter:
         if groq_api_key.strip() and groq_api_key.strip() not in self.groq_keys:
             self.groq_keys.insert(0, groq_api_key.strip())
 
-        self.gemini_model = gemini_model.strip() or "gemini-helium"
-        self.groq_model = groq_model.strip() or "llama-3.3-70b-versatile"
+        raw_gm = (gemini_model or "").strip()
+        if not raw_gm or raw_gm.startswith(_DEAD_GEMINI_PREFIXES):
+            raw_gm = "gemini-helium"
+        self.gemini_model = raw_gm
+
+        raw_qm = (groq_model or "").strip()
+        if not raw_qm or "gpt-oss" in raw_qm:
+            raw_qm = "qwen/qwen3.8-27b"
+        self.groq_model = raw_qm
+
+        self.cerebras_model = (cerebras_model or "").strip() or "qwen-3.8-27b"
         self.openrouter_api_key = openrouter_api_key.strip()
         self.openrouter_model = openrouter_model.strip() or "openrouter/free"
         self.timeout_seconds = timeout_seconds
         self.breaker = ProviderCircuitBreaker()
         self.last_errors: dict[str, str] = {}
         self._http_client: httpx.AsyncClient | None = None
+        self._c_idx = 0
         self._g_idx = 0
         self._q_idx = 0
 
@@ -242,13 +261,25 @@ class AIRouter:
                 tag = f"groq_k{idx}" if fb_i == 0 else f"groq_fb{fb_i}_k{idx}"
                 groq_attempts.append((tag, m, key))
 
-        # Multi-group quota shield:
-        # - Text chat -> Groq FIRST (17,400+ RPD across Llama/Qwen) so Gemini quota stays fresh!
-        # - Media (photos/videos/voice/stickers) -> Gemini FIRST, Groq fallback.
+        cerebras_attempts: list[tuple[str, str, str]] = []
+        for idx, key in self._ordered_keys(self.cerebras_keys, self._c_idx):
+            seen_c: set[str] = set()
+            for fb_i, m in enumerate((self.cerebras_model, *CEREBRAS_FALLBACK_MODELS)):
+                if not m or m in seen_c:
+                    continue
+                seen_c.add(m)
+                tag = f"cerebras_k{idx}" if fb_i == 0 else f"cerebras_fb{fb_i}_k{idx}"
+                cerebras_attempts.append((tag, m, key))
+
+        # Multi-group quota shield (v9.0, zero OpenAI models):
+        # - Text chat -> Cerebras (qwen-3.8-27b, NO daily cap) -> Groq (qwen3.8-27b) -> Gemini (latest)
+        # - Media (photos/videos/voice/stickers) -> Gemini FIRST, Cerebras/Groq fallback.
         if has_media:
             attempts.extend(gemini_attempts)
+            attempts.extend(cerebras_attempts)
             attempts.extend(groq_attempts)
         else:
+            attempts.extend(cerebras_attempts)
             attempts.extend(groq_attempts)
             attempts.extend(gemini_attempts)
 
@@ -256,7 +287,7 @@ class AIRouter:
             attempts.append(("openrouter", self.openrouter_model, self.openrouter_api_key))
 
         if not attempts:
-            raise RuntimeError("No AI API key configured! Set GEMINI_API_KEYS or GROQ_API_KEYS.")
+            raise RuntimeError("No AI API key configured! Set CEREBRAS_API_KEYS, GROQ_API_KEYS, or GEMINI_API_KEYS.")
 
         # If every provider's circuit breaker is open at once, reset and try all of them
         # instead of failing immediately with "All AI providers failed: None"!
@@ -285,6 +316,17 @@ class AIRouter:
                     )
                     if self.gemini_keys:
                         self._g_idx = (self._g_idx + 1) % len(self.gemini_keys)
+                elif tag.startswith("cerebras"):
+                    text = await self._call_openai_compat(
+                        url="https://api.cerebras.ai/v1/chat/completions",
+                        api_key=api_key,
+                        model=model,
+                        system_prompt=system_prompt,
+                        history=history,
+                        user_message=user_message,
+                    )
+                    if self.cerebras_keys:
+                        self._c_idx = (self._c_idx + 1) % len(self.cerebras_keys)
                 elif tag.startswith("groq"):
                     text = await self._call_openai_compat(
                         url="https://api.groq.com/openai/v1/chat/completions",
@@ -335,11 +377,12 @@ class AIRouter:
                     provider="banter_shield",
                     latency_ms=5,
                 )
-        g_err = next((f"{k}={v[:110]}" for k, v in self.last_errors.items() if k.startswith("gemini")), "")
-        q_err = next((f"{k}={v[:110]}" for k, v in self.last_errors.items() if k.startswith("groq")), "")
-        summary_parts = [x for x in (q_err, g_err) if x]
+        c_err = next((f"{k}={v[:100]}" for k, v in self.last_errors.items() if k.startswith("cerebras")), "")
+        q_err = next((f"{k}={v[:100]}" for k, v in self.last_errors.items() if k.startswith("groq")), "")
+        g_err = next((f"{k}={v[:100]}" for k, v in self.last_errors.items() if k.startswith("gemini")), "")
+        summary_parts = [x for x in (c_err, q_err, g_err) if x]
         summary = " | ".join(summary_parts) if summary_parts else str(last_error)
-        raise RuntimeError(f"All AI providers failed: {summary}")
+        raise RuntimeError(f"[{ROUTER_BUILD_TAG}] All AI providers failed: {summary}")
 
     async def test_providers(self) -> dict[str, str]:
         """Run a live diagnostic ping on configured providers for /testai & /owner panel."""
@@ -488,14 +531,24 @@ class AIRouter:
         messages.append({"role": "user", "content": f"<user_message>{user_message}</user_message>"})
 
         headers = {"Authorization": f"Bearer {api_key}"}
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": 0.85,
-            "max_tokens": 1024,
-            "frequency_penalty": 0.4,
-            "presence_penalty": 0.3,
-        }
+        is_cerebras = "cerebras.ai" in url
+        if is_cerebras:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.8,
+                "max_completion_tokens": 600,
+            }
+        else:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.85,
+                "max_tokens": 768,
+            }
+            if "qwen" not in model:
+                payload["frequency_penalty"] = 0.4
+                payload["presence_penalty"] = 0.3
         client = self._get_client()
         resp = await client.post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
         if resp.status_code >= 400:
@@ -505,4 +558,8 @@ class AIRouter:
         choices = data.get("choices") or []
         if not choices:
             raise ValueError("Provider returned empty choices")
-        return (choices[0].get("message", {}).get("content") or "").strip()
+        raw_out = (choices[0].get("message", {}).get("content") or "").strip()
+        if "<think>" in raw_out:
+            import re as _re
+            raw_out = _re.sub(r"<think>[\s\S]*?</think>\s*", "", raw_out).strip()
+        return raw_out
