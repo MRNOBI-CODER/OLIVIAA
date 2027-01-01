@@ -37,7 +37,7 @@
     },
     "GEMINI_MODEL": {
       "description": "Primary Gemini model",
-      "value": "gemini-2.5-flash",
+      "value": "gemini-helium",
       "required": false
     },
     "GROQ_API_KEY": {
@@ -50,7 +50,7 @@
     },
     "GROQ_MODEL": {
       "description": "Primary Groq model",
-      "value": "llama-3.3-70b-versatile",
+      "value": "qwen/qwen3.8-27b",
       "required": false
     },
     "OPENROUTER_API_KEY": {
@@ -92,6 +92,10 @@
     "ENABLE_WEB_SEARCH": {
       "description": "Enable live /search web lookup",
       "value": "true",
+      "required": false
+    },
+    "CEREBRAS_API_KEYS": {
+      "description": "Free Cerebras API key(s), comma-separated (qwen-3.8-27b has NO daily cap!)",
       "required": false
     }
   },
